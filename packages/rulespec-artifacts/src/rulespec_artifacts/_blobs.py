@@ -65,14 +65,27 @@ def _child(parent: int, name: str, *, create: bool) -> int:
         raise ValueError("blob store layout is missing or is not a present non-symlink directory") from error
 
 
-def _exists(directory: int, name: str) -> bool:
+def _stat_existing(directory: int, name: str) -> os.stat_result | None:
     try:
         state = os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
-        return False
+        return None
     if not stat.S_ISREG(state.st_mode):
         raise BlobIntegrityError("blob destination is not a regular file")
-    return True
+    return state
+
+
+def _check_existing(directory: int, name: str, digest: str, byte_size: int) -> None:
+    """Confirm an existing CAS object is a regular file of the expected size."""
+
+    try:
+        state = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise BlobIntegrityError(f"immutable blob disappeared: {digest}") from error
+    except OSError as error:
+        raise BlobIntegrityError(f"cannot inspect immutable blob: {digest}") from error
+    if not stat.S_ISREG(state.st_mode) or state.st_size != byte_size:
+        raise BlobIntegrityError(f"blob differs from its content identity: {digest}")
 
 
 #: One read plus at most two re-reads while only ctime or mode keeps moving.
@@ -262,13 +275,19 @@ class LocalBlobWriter:
         max_bytes: int,
         expected_digest: str | None = None,
         expected_size: int | None = None,
+        verify_existing: bool = False,
     ) -> LocalBlobWrite:
-        """Hash and stage at most max_bytes; verify reuse instead of overwriting.
+        """Hash and stage at most max_bytes; reuse existing blobs without overwriting.
 
-        Verification refuses any change to a blob's device, inode, size or
-        mtime and any digest mismatch. A move of ctime or mode alone, which is
-        what another writer's pending-hardlink cleanup or a chmod leaves, is
-        re-read rather than refused; a blob that keeps changing is refused.
+        A newly created staging file is hashed in-flight, flushed with
+        ``os.fsync``, and linked atomically without a redundant post-write full
+        readback. When an object already exists at the destination (either on
+        early reuse or after a ``FileExistsError`` race), the default path
+        checks regular-file type and exact byte size via ``stat`` without
+        re-hashing the file. Pass ``verify_existing=True`` to re-hash an
+        existing object in full; that check refuses any change to device,
+        inode, size or mtime and any digest mismatch, re-reads a ctime/mode
+        move, and refuses a blob that keeps changing.
         """
 
         _nonnegative(max_bytes, "max_bytes")
@@ -297,16 +316,21 @@ class LocalBlobWriter:
                 return name
 
             name = select_destination(expected_digest) if expected_digest is not None else ""
-            if expected_digest is not None and expected_size is not None and _exists(destination, name):
-                _verify(destination, name, expected_digest, expected_size)
-                self._durable(root, prefix, destination, shard, shard_identity)
-                return LocalBlobWrite(
-                    expected_digest,
-                    f"{self.object_prefix}/{shard + '/' if shard else ''}{name}",
-                    expected_size,
-                    True,
-                    0,
-                )
+            if expected_digest is not None and expected_size is not None:
+                existing_state = _stat_existing(destination, name)
+                if existing_state is not None:
+                    if verify_existing:
+                        _verify(destination, name, expected_digest, expected_size)
+                    elif existing_state.st_size != expected_size:
+                        raise BlobIntegrityError(f"blob differs from its content identity: {expected_digest}")
+                    self._durable(root, prefix, destination, shard, shard_identity)
+                    return LocalBlobWrite(
+                        expected_digest,
+                        f"{self.object_prefix}/{shard + '/' if shard else ''}{name}",
+                        expected_size,
+                        True,
+                        0,
+                    )
 
             descriptor, pending_name = _pending_file(pending)
             staged_identity = _identity(descriptor)
@@ -314,7 +338,6 @@ class LocalBlobWriter:
             digest = hashlib.sha256()
             try:
                 for chunk in chunks:
-                    self._recheck(shard, shard_identity)
                     if not isinstance(chunk, bytes):
                         raise TypeError("blob chunks must be bytes")
                     if len(chunk) > max_bytes - observed:
@@ -338,7 +361,11 @@ class LocalBlobWriter:
                     name = select_destination(actual)
                 self._recheck(shard, shard_identity)
                 staged = os.stat(pending_name, dir_fd=pending, follow_symlinks=False)
-                if not stat.S_ISREG(staged.st_mode) or (staged.st_dev, staged.st_ino) != staged_identity:
+                if (
+                    not stat.S_ISREG(staged.st_mode)
+                    or (staged.st_dev, staged.st_ino) != staged_identity
+                    or staged.st_size != observed
+                ):
                     raise BlobIntegrityError("blob staging file changed during the write")
                 reused = False
                 try:
@@ -351,7 +378,11 @@ class LocalBlobWriter:
                     )
                 except FileExistsError:
                     reused = True
-                _verify(destination, name, actual, observed)
+                if reused:
+                    if verify_existing:
+                        _verify(destination, name, actual, observed)
+                    else:
+                        _check_existing(destination, name, actual, observed)
                 self._durable(root, prefix, destination, shard, shard_identity)
             finally:
                 os.close(descriptor)

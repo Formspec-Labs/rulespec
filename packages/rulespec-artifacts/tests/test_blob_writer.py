@@ -80,10 +80,18 @@ class BlobWriterTest(unittest.TestCase):
     def test_declared_size_over_bound_refuses_before_input_or_reuse(self) -> None:
         writer = LocalBlobWriter(self.root)
         writer.put([b"abc"], max_bytes=3)
-        with patch("rulespec_artifacts._blobs._verify") as verification:
-            with self.assertRaises(BlobLimitError):
-                writer.put(None, max_bytes=2, expected_digest=digest(b"abc"), expected_size=3)
-            verification.assert_not_called()
+        for verify_existing in (False, True):
+            with self.subTest(verify_existing=verify_existing):
+                with patch("rulespec_artifacts._blobs._verify") as verification:
+                    with self.assertRaises(BlobLimitError):
+                        writer.put(
+                            None,
+                            max_bytes=2,
+                            expected_digest=digest(b"abc"),
+                            expected_size=3,
+                            verify_existing=verify_existing,
+                        )
+                    verification.assert_not_called()
 
     def test_invalid_limits_and_layouts(self) -> None:
         writer = LocalBlobWriter(self.root)
@@ -112,11 +120,31 @@ class BlobWriterTest(unittest.TestCase):
         writer = LocalBlobWriter(self.root)
         result = writer.put([b"correct"], max_bytes=7)
         target = self.root / result.object_key
-        for corruption in (b"badsize", b"short"):
-            target.write_bytes(corruption)
-            with self.subTest(corruption=corruption), self.assertRaises(BlobIntegrityError):
-                writer.put([b"correct"], max_bytes=7, expected_digest=result.digest, expected_size=7)
-            self.assertEqual(target.read_bytes(), corruption)
+        # Wrong-size corruption is always refused, even without full re-hashing.
+        target.write_bytes(b"short")
+        for verify_existing in (False, True):
+            with self.subTest(corruption=b"short", verify_existing=verify_existing), self.assertRaises(
+                BlobIntegrityError
+            ):
+                writer.put(
+                    [b"correct"],
+                    max_bytes=7,
+                    expected_digest=result.digest,
+                    expected_size=7,
+                    verify_existing=verify_existing,
+                )
+            self.assertEqual(target.read_bytes(), b"short")
+        # Same-size byte corruption is caught when explicit verify_existing=True is requested.
+        target.write_bytes(b"badsize")
+        with self.subTest(corruption=b"badsize"), self.assertRaises(BlobIntegrityError):
+            writer.put(
+                [b"correct"],
+                max_bytes=7,
+                expected_digest=result.digest,
+                expected_size=7,
+                verify_existing=True,
+            )
+        self.assertEqual(target.read_bytes(), b"badsize")
 
     def test_nonregular_existing_target_is_refused(self) -> None:
         writer = LocalBlobWriter(self.root)
@@ -156,12 +184,41 @@ class BlobWriterTest(unittest.TestCase):
         writer = LocalBlobWriter(self.root)
         target = self.root / "sha256" / digest(b"valid")[7:]
 
-        def race(*args, **kwargs):
+        def race_wrong_size(*args, **kwargs):
+            target.write_bytes(b"bad")
+            raise FileExistsError("another publisher won")
+
+        with patch("rulespec_artifacts._blobs.os.link", side_effect=race_wrong_size), self.assertRaises(
+            BlobIntegrityError
+        ):
+            writer.put([b"valid"], max_bytes=5)
+        self.assertEqual(target.read_bytes(), b"bad")
+        self.assertEqual(list((self.root / ".pending").iterdir()), [])
+        target.unlink()
+
+        sentinel = Path(self.temporary.name) / "race-sentinel"
+        sentinel.write_bytes(b"valid")
+
+        def race_symlink(*args, **kwargs):
+            target.symlink_to(sentinel)
+            raise FileExistsError("another publisher won")
+
+        with patch("rulespec_artifacts._blobs.os.link", side_effect=race_symlink), self.assertRaises(
+            BlobIntegrityError
+        ):
+            writer.put([b"valid"], max_bytes=5)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(list((self.root / ".pending").iterdir()), [])
+        target.unlink()
+
+        def race_same_size(*args, **kwargs):
             target.write_bytes(b"wrong")
             raise FileExistsError("another publisher won")
 
-        with patch("rulespec_artifacts._blobs.os.link", side_effect=race), self.assertRaises(BlobIntegrityError):
-            writer.put([b"valid"], max_bytes=5)
+        with patch("rulespec_artifacts._blobs.os.link", side_effect=race_same_size), self.assertRaises(
+            BlobIntegrityError
+        ):
+            writer.put([b"valid"], max_bytes=5, verify_existing=True)
         self.assertEqual(target.read_bytes(), b"wrong")
         self.assertEqual(list((self.root / ".pending").iterdir()), [])
 
@@ -394,7 +451,13 @@ class BlobWriterTest(unittest.TestCase):
 
         def reuse():
             current.role, current.released = "reuse", False
-            return second.put((), max_bytes=len(payload), expected_digest=digest(payload), expected_size=len(payload))
+            return second.put(
+                (),
+                max_bytes=len(payload),
+                expected_digest=digest(payload),
+                expected_size=len(payload),
+                verify_existing=True,
+            )
 
         with (
             patch("rulespec_artifacts._blobs.os.unlink", side_effect=unlink),
@@ -437,7 +500,13 @@ class BlobWriterTest(unittest.TestCase):
                     return block
 
                 with patch("rulespec_artifacts._blobs.os.read", side_effect=read):
-                    reused = writer.put(None, max_bytes=len(payload), expected_digest=result.digest, expected_size=len(payload))
+                    reused = writer.put(
+                        None,
+                        max_bytes=len(payload),
+                        expected_digest=result.digest,
+                        expected_size=len(payload),
+                        verify_existing=True,
+                    )
                 self.assertTrue(reused.reused)
                 self.assertGreaterEqual(len(passes), 2, "a ctime-only move must trigger a second read")
         self.assertEqual(target.read_bytes(), payload)
@@ -461,7 +530,13 @@ class BlobWriterTest(unittest.TestCase):
             return block
 
         with patch("rulespec_artifacts._blobs.os.read", side_effect=read), self.assertRaises(BlobIntegrityError):
-            writer.put(None, max_bytes=len(payload), expected_digest=result.digest, expected_size=len(payload))
+            writer.put(
+                None,
+                max_bytes=len(payload),
+                expected_digest=result.digest,
+                expected_size=len(payload),
+                verify_existing=True,
+            )
         self.assertEqual(target.read_bytes(), b"replaced bytes")
 
     def test_a_blob_that_keeps_changing_is_refused_after_a_bounded_number_of_passes(self) -> None:
@@ -479,10 +554,71 @@ class BlobWriterTest(unittest.TestCase):
             return block
 
         with patch("rulespec_artifacts._blobs.os.read", side_effect=read), self.assertRaises(BlobIntegrityError) as error:
-            writer.put(None, max_bytes=len(payload), expected_digest=result.digest, expected_size=len(payload))
+            writer.put(
+                None,
+                max_bytes=len(payload),
+                expected_digest=result.digest,
+                expected_size=len(payload),
+                verify_existing=True,
+            )
         self.assertIn("kept changing", str(error.exception))
         self.assertEqual(len(passes), 3)
         self.assertEqual(target.read_bytes(), payload)
+
+    def test_fresh_create_performs_no_post_write_reread(self) -> None:
+        writer = LocalBlobWriter(self.root)
+        for idx, verify_existing in enumerate((False, True)):
+            payload = f"fresh-payload-{idx}".encode()
+            with (
+                self.subTest(verify_existing=verify_existing),
+                patch("rulespec_artifacts._blobs._verify") as verify_mock,
+                patch("rulespec_artifacts._blobs.os.read") as read_mock,
+            ):
+                result = writer.put(
+                    [payload[:5], payload[5:]],
+                    max_bytes=len(payload),
+                    verify_existing=verify_existing,
+                )
+                verify_mock.assert_not_called()
+                read_mock.assert_not_called()
+            self.assertFalse(result.reused)
+            self.assertEqual(result.bytes_written, len(payload))
+            self.assertEqual((self.root / result.object_key).read_bytes(), payload)
+
+    def test_default_reuse_performs_no_full_file_reread(self) -> None:
+        writer = LocalBlobWriter(self.root)
+        payload = b"cached immutable content"
+        created = writer.put([payload], max_bytes=len(payload))
+
+        def unavailable():
+            raise AssertionError("early reuse must not consume input")
+            yield b""
+
+        with (
+            patch("rulespec_artifacts._blobs._verify") as verify_mock,
+            patch("rulespec_artifacts._blobs.os.read") as read_mock,
+        ):
+            early = writer.put(
+                unavailable(),
+                max_bytes=len(payload),
+                expected_digest=created.digest,
+                expected_size=len(payload),
+            )
+            eexist = writer.put([payload], max_bytes=len(payload))
+            verify_mock.assert_not_called()
+            read_mock.assert_not_called()
+
+        self.assertEqual((early.reused, early.bytes_written), (True, 0))
+        self.assertEqual((eexist.reused, eexist.bytes_written), (True, len(payload)))
+        self.assertEqual((self.root / created.object_key).read_bytes(), payload)
+
+    def test_chunk_loop_does_not_recheck_layout_per_chunk(self) -> None:
+        writer = LocalBlobWriter(self.root)
+        chunks = [b"x"] * 50
+        with patch.object(writer, "_recheck", wraps=writer._recheck) as recheck_mock:
+            result = writer.put(chunks, max_bytes=len(chunks))
+        self.assertEqual(result.byte_size, 50)
+        self.assertLessEqual(recheck_mock.call_count, 6)
 
     def test_expected_root_pins_the_admitted_directory_before_any_write(self) -> None:
         self.root.mkdir()

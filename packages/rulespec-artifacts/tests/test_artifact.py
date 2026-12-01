@@ -21,6 +21,7 @@ from rulespec_artifacts import (
     CompositionRelation,
     DerivationRelation,
     FramedSection,
+    ImmutableBlobReceipt,
     ImmutableMemberReceipt,
     KnownLimit,
     LocalBlobSource,
@@ -30,6 +31,8 @@ from rulespec_artifacts import (
     MemberSourceError,
     PinnedLocalDirectory,
     Producer,
+    ReceiptBlobSource,
+    ReceiptMemberSource,
     _artifact,
     admit_artifact,
     build_artifact_root,
@@ -37,6 +40,7 @@ from rulespec_artifacts import (
     describe_member,
     describe_member_from_receipt,
     framed_section_digest,
+    iter_member_descriptors,
     move_child_directory_no_replace,
     parse_canonical_json,
     publish_child_directory_no_replace,
@@ -66,13 +70,13 @@ class MemorySource:
 
 
 class ReceiptMemorySource(MemorySource):
-    """Test one versioned object store without reading admitted payload bytes."""
+    """Test one object store without reading admitted payload bytes."""
 
     def __init__(
         self,
         files: dict[str, bytes],
         *,
-        receipt_overrides: dict[str, ImmutableMemberReceipt] | None = None,
+        receipt_overrides: dict[str, object] | None = None,
     ) -> None:
         super().__init__(files)
         self.opened: list[str] = []
@@ -84,17 +88,58 @@ class ReceiptMemorySource(MemorySource):
         with super().open(key) as stream:
             yield stream
 
-    def receipt(self, object_key: str) -> ImmutableMemberReceipt:
+    def receipt(self, object_key: str) -> ImmutableMemberReceipt | None:
+        if object_key in self.receipt_overrides:
+            return self.receipt_overrides[object_key]  # type: ignore[return-value]
         if object_key not in self.files:
             raise MemberNotFoundError(object_key)
-        if object_key in self.receipt_overrides:
-            return self.receipt_overrides[object_key]
         payload = self.files[object_key]
         return ImmutableMemberReceipt(
             object_key=object_key,
             byte_size=len(payload),
             sha256=sha256_digest(payload),
             version_id=f"version:{object_key}",
+        )
+
+
+class ReceiptMemoryBlobSource:
+    """Test an external blob store using immutable receipts without body reads."""
+
+    def __init__(
+        self,
+        blobs: dict[str, bytes],
+        *,
+        receipt_overrides: dict[str, object] | None = None,
+        use_etag: bool = True,
+    ) -> None:
+        self.blobs = blobs
+        self.opened: list[str] = []
+        self.receipt_overrides = receipt_overrides or {}
+        self.use_etag = use_etag
+
+    @contextlib.contextmanager
+    def open(self, blob_ref: str):  # type: ignore[no-untyped-def]
+        self.opened.append(blob_ref)
+        if blob_ref not in self.blobs:
+            raise MemberNotFoundError(blob_ref)
+        yield io.BytesIO(self.blobs[blob_ref])
+
+    def receipt(self, blob_ref: str) -> ImmutableBlobReceipt | None:
+        if blob_ref in self.receipt_overrides:
+            return self.receipt_overrides[blob_ref]  # type: ignore[return-value]
+        if blob_ref not in self.blobs:
+            raise MemberNotFoundError(blob_ref)
+        payload = self.blobs[blob_ref]
+        if self.use_etag:
+            return ImmutableBlobReceipt(
+                blob_ref=blob_ref,
+                byte_size=len(payload),
+                etag=f'"etag-{blob_ref[-12:]}-1"',
+            )
+        return ImmutableBlobReceipt(
+            blob_ref=blob_ref,
+            byte_size=len(payload),
+            version_id=f"version:{blob_ref}",
         )
 
 
@@ -573,6 +618,90 @@ class ArtifactTests(unittest.TestCase):
                 version_id="null",
             )
 
+    def test_immutable_provider_receipt_supports_etag_for_unversioned_create_only_stores(
+        self,
+    ) -> None:
+        files, _ = artifact_files()
+        payload = files["records/a.jsonl"]
+        etag_receipt = ImmutableMemberReceipt(
+            object_key="records/a.jsonl",
+            byte_size=len(payload),
+            sha256=sha256_digest(payload),
+            etag='"d41d8cd98f00b204e9800998ecf8427e-2"',
+        )
+        self.assertIsNone(etag_receipt.version_id)
+        self.assertEqual(etag_receipt.etag, '"d41d8cd98f00b204e9800998ecf8427e-2"')
+        source = ReceiptMemorySource(
+            files,
+            receipt_overrides={"records/a.jsonl": etag_receipt},
+        )
+        self.assertIsInstance(source, ReceiptMemberSource)
+        self.assertEqual(verify_artifact(source).code, "valid")
+        self.assertEqual(source.opened, [ROOT_OBJECT_KEY, "manifests/all.json"])
+
+        # Both version_id and etag supplied together are accepted and validated.
+        both = ImmutableMemberReceipt(
+            object_key="records/a.jsonl",
+            byte_size=len(payload),
+            sha256=sha256_digest(payload),
+            version_id="v1",
+            etag="d41d8cd98f00b204e9800998ecf8427e",
+        )
+        self.assertEqual((both.version_id, both.etag), ("v1", "d41d8cd98f00b204e9800998ecf8427e"))
+
+        # Neither version_id nor etag is refused.
+        with self.assertRaises(ArtifactVerificationError) as missing_identity:
+            ImmutableMemberReceipt(
+                object_key="records/a.jsonl",
+                byte_size=1,
+                sha256="sha256:" + "f" * 64,
+            )
+        self.assertEqual(missing_identity.exception.issue.code, "invalid.schema")
+
+        # Invalid version_id is still refused even when a valid etag is supplied.
+        with self.assertRaisesRegex(
+            ArtifactVerificationError,
+            "non-null immutable provider version",
+        ):
+            ImmutableMemberReceipt(
+                object_key="records/a.jsonl",
+                byte_size=1,
+                sha256="sha256:" + "f" * 64,
+                version_id="null",
+                etag='"abc"',
+            )
+
+        # Invalid etag values are refused even when a valid version_id is supplied.
+        for bad_etag in ("", '""', '"', "null", '"null"', 'W/"abc"', "w/abc", "has space"):
+            with self.subTest(etag=bad_etag), self.assertRaises(ArtifactVerificationError) as err:
+                ImmutableMemberReceipt(
+                    object_key="records/a.jsonl",
+                    byte_size=1,
+                    sha256="sha256:" + "f" * 64,
+                    version_id="v1",
+                    etag=bad_etag,
+                )
+            self.assertEqual(err.exception.issue.code, "invalid.schema")
+
+    def test_receipt_member_source_none_falls_back_to_streaming_and_invalid_type_fails(
+        self,
+    ) -> None:
+        files, _ = artifact_files()
+        fallback = ReceiptMemorySource(files, receipt_overrides={"records/a.jsonl": None})
+        self.assertEqual(verify_artifact(fallback).code, "valid")
+        self.assertIn("records/a.jsonl", fallback.opened)
+
+        corrupt_files = dict(files)
+        corrupt_files["records/a.jsonl"] = b"tampered"
+        corrupt_fallback = ReceiptMemorySource(
+            corrupt_files, receipt_overrides={"records/a.jsonl": None}
+        )
+        self.assertEqual(verify_artifact(corrupt_fallback).code, "invalid.member-digest")
+
+        bad_type = ReceiptMemorySource(files, receipt_overrides={"records/a.jsonl": "not-a-receipt"})
+        self.assertEqual(verify_artifact(bad_type).code, "invalid.member-digest")
+        self.assertNotIn("records/a.jsonl", bad_type.opened)
+
     def test_external_blob_uses_injected_digest_source(self) -> None:
         files, blobs = artifact_files(external=True)
         self.assertEqual(
@@ -582,6 +711,132 @@ class ArtifactTests(unittest.TestCase):
             verify_artifact(MemorySource(files), blob_source=MemorySource(blobs)).code,
             "valid",
         )
+
+    def test_receipt_blob_source_verifies_external_blob_without_downloading_body(
+        self,
+    ) -> None:
+        files, blobs = artifact_files(external=True)
+        (blob_ref,) = blobs
+
+        for use_etag in (True, False):
+            with self.subTest(use_etag=use_etag):
+                blob_source = ReceiptMemoryBlobSource(blobs, use_etag=use_etag)
+                self.assertIsInstance(blob_source, ReceiptBlobSource)
+                self.assertEqual(
+                    verify_artifact(MemorySource(files), blob_source=blob_source).code,
+                    "valid",
+                )
+                self.assertEqual(blob_source.opened, [])
+
+        # Mismatched size or ref fails closed without opening the body.
+        wrong_size = ReceiptMemoryBlobSource(
+            blobs,
+            receipt_overrides={
+                blob_ref: ImmutableBlobReceipt(
+                    blob_ref=blob_ref, byte_size=len(blobs[blob_ref]) + 1, etag='"abc"'
+                )
+            },
+        )
+        self.assertEqual(
+            verify_artifact(MemorySource(files), blob_source=wrong_size).code,
+            "invalid.member-digest",
+        )
+        self.assertEqual(wrong_size.opened, [])
+
+        wrong_ref = ReceiptMemoryBlobSource(
+            blobs,
+            receipt_overrides={
+                blob_ref: ImmutableBlobReceipt(
+                    blob_ref="sha256:" + "0" * 64,
+                    byte_size=len(blobs[blob_ref]),
+                    etag='"abc"',
+                )
+            },
+        )
+        self.assertEqual(
+            verify_artifact(MemorySource(files), blob_source=wrong_ref).code,
+            "invalid.member-digest",
+        )
+        self.assertEqual(wrong_ref.opened, [])
+
+        # Missing blob raises MemberNotFoundError -> invalid.membership-missing.
+        missing = ReceiptMemoryBlobSource({})
+        self.assertEqual(
+            verify_artifact(MemorySource(files), blob_source=missing).code,
+            "invalid.membership-missing",
+        )
+
+        # Returning None falls back to streaming open() + SHA-256 verification.
+        fallback = ReceiptMemoryBlobSource(blobs, receipt_overrides={blob_ref: None})
+        self.assertEqual(
+            verify_artifact(MemorySource(files), blob_source=fallback).code,
+            "valid",
+        )
+        self.assertEqual(fallback.opened, [blob_ref])
+
+        corrupt_fallback = ReceiptMemoryBlobSource(
+            {blob_ref: b"tampered"}, receipt_overrides={blob_ref: None}
+        )
+        self.assertEqual(
+            verify_artifact(MemorySource(files), blob_source=corrupt_fallback).code,
+            "invalid.member-digest",
+        )
+
+        # Returning a non-receipt fails closed.
+        bad_type = ReceiptMemoryBlobSource(blobs, receipt_overrides={blob_ref: "bad"})
+        self.assertEqual(
+            verify_artifact(MemorySource(files), blob_source=bad_type).code,
+            "invalid.member-digest",
+        )
+        self.assertEqual(bad_type.opened, [])
+
+        # Schema validation on ImmutableBlobReceipt itself.
+        with self.assertRaises(ArtifactVerificationError) as no_id:
+            ImmutableBlobReceipt(blob_ref=blob_ref, byte_size=1)
+        self.assertEqual(no_id.exception.issue.code, "invalid.schema")
+        with self.assertRaises(ArtifactVerificationError) as null_ver:
+            ImmutableBlobReceipt(blob_ref=blob_ref, byte_size=1, version_id="null")
+        self.assertEqual(null_ver.exception.issue.code, "invalid.schema")
+        with self.assertRaises(ArtifactVerificationError) as bad_etag:
+            ImmutableBlobReceipt(blob_ref=blob_ref, byte_size=1, etag='""')
+        self.assertEqual(bad_etag.exception.issue.code, "invalid.schema")
+
+    def test_iter_member_descriptors_uses_cached_descriptors_without_reopening_manifest(
+        self,
+    ) -> None:
+        files, _ = artifact_files()
+        source = ReceiptMemorySource(files)
+        admitted = admit_artifact(source)
+        self.assertEqual(source.opened, [ROOT_OBJECT_KEY, "manifests/all.json"])
+        self.assertIsNotNone(admitted.member_descriptors)
+        self.assertEqual(len(admitted.member_descriptors or ()), 1)
+
+        first = list(iter_member_descriptors(admitted, source))
+        second = list(iter_member_descriptors(admitted, source))
+        self.assertEqual(first, second)
+        self.assertEqual(first, list(admitted.member_descriptors or ()))
+        # Manifest was NOT re-opened on repeated descriptor iterations.
+        self.assertEqual(source.opened, [ROOT_OBJECT_KEY, "manifests/all.json"])
+
+        # A stricter manifest_byte_limit still enforces invalid.limit.
+        with self.assertRaises(ArtifactVerificationError) as limit_error:
+            list(iter_member_descriptors(admitted, source, manifest_byte_limit=10))
+        self.assertEqual(limit_error.exception.issue.code, "invalid.limit")
+
+        # Exceeding the cache limit leaves member_descriptors=None and falls back to streaming.
+        with patch.object(_artifact, "DEFAULT_MEMBER_DESCRIPTOR_CACHE_LIMIT", 0):
+            uncached_source = ReceiptMemorySource(files)
+            uncached = admit_artifact(uncached_source)
+            self.assertIsNone(uncached.member_descriptors)
+            self.assertEqual(
+                uncached_source.opened, [ROOT_OBJECT_KEY, "manifests/all.json"]
+            )
+            streamed = list(iter_member_descriptors(uncached, uncached_source))
+            self.assertEqual(streamed, first)
+            self.assertEqual(
+                uncached_source.opened,
+                [ROOT_OBJECT_KEY, "manifests/all.json", "manifests/all.json"],
+            )
 
     def test_known_limit_evidence_must_resolve(self) -> None:
         files, _ = artifact_files()
@@ -638,14 +893,19 @@ class ArtifactTests(unittest.TestCase):
             with LocalBlobSource(Path(directory)).open(digest) as stream:
                 self.assertEqual(stream.read(), payload)
 
-    def test_local_blob_source_verifies_content_address_on_every_open(self) -> None:
+    def test_local_blob_source_verifies_content_address_when_verify_on_open_enabled(
+        self,
+    ) -> None:
         payload = b"blob"
         digest = sha256_digest(payload)
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "sha256" / digest.removeprefix("sha256:")
-            target.parent.mkdir()
+            root = Path(directory)
+            blob_root = root / "blobs"
+            target = blob_root / "sha256" / digest.removeprefix("sha256:")
+            target.parent.mkdir(parents=True)
             target.write_bytes(payload)
-            source = LocalBlobSource(Path(directory))
+            source = LocalBlobSource(blob_root, verify_on_open=True)
+            self.assertTrue(source.verify_on_open)
 
             with source.open(digest) as stream:
                 self.assertEqual(stream.read(), payload)
@@ -655,6 +915,47 @@ class ArtifactTests(unittest.TestCase):
                 with source.open(digest):
                     pass
             self.assertEqual(changed.exception.issue.code, "invalid.member-digest")
+
+            pinned_source = PinnedLocalDirectory(root).blob_source(
+                "blobs", verify_on_open=True
+            )
+            with self.assertRaises(ArtifactVerificationError) as pinned_changed:
+                with pinned_source.open(digest):
+                    pass
+            self.assertEqual(
+                pinned_changed.exception.issue.code, "invalid.member-digest"
+            )
+
+    def test_local_blob_source_default_skips_prehash_and_admission_still_detects_corruption(
+        self,
+    ) -> None:
+        files, blobs = artifact_files(external=True)
+        (digest, payload) = next(iter(blobs.items()))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            blob_root = root / "blobs"
+            target = blob_root / "sha256" / digest.removeprefix("sha256:")
+            target.parent.mkdir(parents=True)
+            target.write_bytes(payload)
+
+            source = LocalBlobSource(blob_root)
+            self.assertFalse(source.verify_on_open)
+            # Opening without reading must not silently pre-hash or seek the file.
+            with patch.object(_artifact.hashlib, "sha256") as sha256_mock:
+                with source.open(digest) as stream:
+                    self.assertEqual(stream.tell(), 0)
+                sha256_mock.assert_not_called()
+
+            # admit_artifact streams and hashes the external blob once via _hash_member,
+            # admitting valid bytes and rejecting corrupted bytes even when verify_on_open=False.
+            self.assertEqual(
+                verify_artifact(MemorySource(files), blob_source=source).code,
+                "valid",
+            )
+            target.write_bytes(b"corrupted!!")
+            with self.assertRaises(ArtifactVerificationError) as corrupted:
+                admit_artifact(MemorySource(files), blob_source=source)
+            self.assertEqual(corrupted.exception.issue.code, "invalid.member-digest")
 
     def test_pinned_local_directory_opens_child_member_and_blob_sources(self) -> None:
         payload = b"blob"
