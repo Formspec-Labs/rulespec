@@ -65,6 +65,7 @@ DEFAULT_ROOT_BYTE_LIMIT = 1024 * 1024
 DEFAULT_MANIFEST_BYTE_LIMIT = 64 * 1024 * 1024
 DEFAULT_READ_CHUNK_BYTES = 1024 * 1024
 DEFAULT_MANIFEST_SPOOL_BYTES = 1024 * 1024
+DEFAULT_MEMBER_DESCRIPTOR_CACHE_LIMIT = 65_536
 DIAGNOSTIC_CODES = (
     "invalid.root-syntax",
     "invalid.format",
@@ -1156,20 +1157,66 @@ class MemberSource(Protocol):
     def open(self, object_key: str) -> AbstractContextManager[BinaryIO]: ...
 
 
+def _validate_receipt_identity(
+    version_id: str | None,
+    etag: str | None,
+    *,
+    path_prefix: str,
+) -> tuple[str | None, str | None]:
+    selected_version: str | None = None
+    if version_id is not None:
+        selected_version = _text(version_id, path=f"{path_prefix}/versionId")
+        if selected_version == "null" or any(
+            character.isspace() for character in selected_version
+        ):
+            _fail(
+                "invalid.schema",
+                f"{path_prefix}/versionId",
+                "version ID must name a non-null immutable provider version",
+            )
+    selected_etag: str | None = None
+    if etag is not None:
+        selected_etag = _text(etag, path=f"{path_prefix}/etag")
+        stripped_etag = selected_etag.strip('"')
+        if (
+            not stripped_etag
+            or stripped_etag == "null"
+            or selected_etag.startswith(("W/", "w/"))
+            or any(character.isspace() for character in selected_etag)
+        ):
+            _fail(
+                "invalid.schema",
+                f"{path_prefix}/etag",
+                "ETag must name a strong non-null immutable provider entity tag",
+            )
+    if selected_version is None and selected_etag is None:
+        _fail(
+            "invalid.schema",
+            path_prefix,
+            "receipt requires a non-null version ID or ETag",
+        )
+    return selected_version, selected_etag
+
+
 @dataclass(frozen=True, slots=True)
 class ImmutableMemberReceipt:
-    """Provider-issued identity for one immutable object-store version.
+    """Provider-issued identity for one immutable object-store member.
 
     The storage adapter, not the artifact producer, supplies this receipt at
-    admission time.  Providers that cannot return an exact SHA-256 checksum,
-    byte size, and immutable version identifier must use ``MemberSource.open``
-    so Rulespec verifies the bytes directly.
+    admission time.  A versioned store supplies ``version_id``; an unversioned
+    create-only store (such as Cloudflare R2) may supply ``etag`` instead when
+    the adapter has verified the object's ``ContentLength`` and ``ETag``
+    against the uploaded or content-addressed bytes.  At least one of
+    ``version_id`` or ``etag`` must be present.  Providers that cannot supply a
+    verified receipt must use ``MemberSource.open`` (or return ``None`` from
+    ``receipt()``) so Rulespec verifies the bytes directly.
     """
 
     object_key: str
     byte_size: int
     sha256: str
-    version_id: str
+    version_id: str | None = None
+    etag: str | None = None
 
     def __post_init__(self) -> None:
         selected_key = validate_object_key(
@@ -1178,29 +1225,57 @@ class ImmutableMemberReceipt:
         )
         selected_size = _uint(self.byte_size, path="memberReceipt/byteSize")
         selected_digest = _digest(self.sha256, path="memberReceipt/sha256")
-        selected_version = _text(
+        selected_version, selected_etag = _validate_receipt_identity(
             self.version_id,
-            path="memberReceipt/versionId",
+            self.etag,
+            path_prefix="memberReceipt",
         )
-        if selected_version == "null" or any(
-            character.isspace() for character in selected_version
-        ):
-            _fail(
-                "invalid.schema",
-                "memberReceipt/versionId",
-                "version ID must name a non-null immutable provider version",
-            )
         object.__setattr__(self, "object_key", selected_key)
         object.__setattr__(self, "byte_size", selected_size)
         object.__setattr__(self, "sha256", selected_digest)
         object.__setattr__(self, "version_id", selected_version)
+        object.__setattr__(self, "etag", selected_etag)
 
 
 @runtime_checkable
 class ReceiptMemberSource(MemberSource, Protocol):
-    """Resolve members through exact provider checksum and version metadata."""
+    """Resolve members through exact provider checksum and version/ETag metadata.
 
-    def receipt(self, object_key: str) -> ImmutableMemberReceipt: ...
+    Returning ``None`` falls back to streaming and hashing bytes through
+    :meth:`MemberSource.open`.
+    """
+
+    def receipt(self, object_key: str) -> ImmutableMemberReceipt | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ImmutableBlobReceipt:
+    """Provider-issued identity for one immutable external content-addressed blob.
+
+    The storage adapter supplies this receipt at admission time.  A versioned
+    store supplies ``version_id``; an unversioned create-only store (such as
+    Cloudflare R2) may supply ``etag`` instead when the adapter has verified
+    the stored object's ``ContentLength`` and ``ETag``.  At least one of
+    ``version_id`` or ``etag`` must be present.
+    """
+
+    blob_ref: str
+    byte_size: int
+    version_id: str | None = None
+    etag: str | None = None
+
+    def __post_init__(self) -> None:
+        selected_ref = _digest(self.blob_ref, path="blobReceipt/blobRef")
+        selected_size = _uint(self.byte_size, path="blobReceipt/byteSize")
+        selected_version, selected_etag = _validate_receipt_identity(
+            self.version_id,
+            self.etag,
+            path_prefix="blobReceipt",
+        )
+        object.__setattr__(self, "blob_ref", selected_ref)
+        object.__setattr__(self, "byte_size", selected_size)
+        object.__setattr__(self, "version_id", selected_version)
+        object.__setattr__(self, "etag", selected_etag)
 
 
 @runtime_checkable
@@ -1208,6 +1283,17 @@ class BlobSource(Protocol):
     """Open an immutable external blob by its qualified content digest."""
 
     def open(self, blob_ref: str) -> AbstractContextManager[BinaryIO]: ...
+
+
+@runtime_checkable
+class ReceiptBlobSource(BlobSource, Protocol):
+    """Resolve external blobs through exact provider checksum and version/ETag metadata.
+
+    Returning ``None`` falls back to streaming and hashing bytes through
+    :meth:`BlobSource.open`.
+    """
+
+    def receipt(self, blob_ref: str) -> ImmutableBlobReceipt | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -1445,10 +1531,15 @@ class PinnedLocalDirectory:
 
         return LocalMemberSource._from_pinned_parent(self, child_key)
 
-    def blob_source(self, child_key: str) -> LocalBlobSource:
+    def blob_source(
+        self, child_key: str, *, verify_on_open: bool = False
+    ) -> LocalBlobSource:
         """Return a content-addressed blob reader at one pinned relative child."""
 
-        return LocalBlobSource._from_member_source(self.member_source(child_key))
+        return LocalBlobSource._from_member_source(
+            self.member_source(child_key),
+            verify_on_open=verify_on_open,
+        )
 
     def move_child_directory_no_replace(
         self,
@@ -2059,31 +2150,43 @@ class LocalMemberSource:
 
 
 class LocalBlobSource:
-    """Read blobs stored as ``sha256/<hex>`` under one local directory."""
+    """Read blobs stored as ``sha256/<hex>`` under one local directory.
 
-    def __init__(self, root: Path) -> None:
+    By default ``open()`` trusts the local content-addressed store and checks
+    pinned directory containment, regular-file type, and file-state stability
+    without reading and hashing the full file before yielding the stream.
+    Pass ``verify_on_open=True`` for explicit full-file SHA-256 verification
+    on every ``open()``.
+    """
+
+    def __init__(self, root: Path, *, verify_on_open: bool = False) -> None:
         self._source = LocalMemberSource(root)
+        self.verify_on_open = verify_on_open
 
     @classmethod
-    def _from_member_source(cls, source: LocalMemberSource) -> Self:
+    def _from_member_source(
+        cls, source: LocalMemberSource, *, verify_on_open: bool = False
+    ) -> Self:
         blob_source = cls.__new__(cls)
         blob_source._source = source
+        blob_source.verify_on_open = verify_on_open
         return blob_source
 
     @contextmanager
     def open(self, blob_ref: str) -> Iterator[BinaryIO]:
         selected = _digest(blob_ref, path="blobRef")
         with self._source.open(f"sha256/{selected.removeprefix('sha256:')}") as stream:
-            digest = hashlib.sha256()
-            while block := stream.read(DEFAULT_READ_CHUNK_BYTES):
-                digest.update(block)
-            if "sha256:" + digest.hexdigest() != selected:
-                _fail(
-                    "invalid.member-digest",
-                    selected,
-                    "local blob bytes differ from their content address",
-                )
-            stream.seek(0)
+            if self.verify_on_open:
+                digest = hashlib.sha256()
+                while block := stream.read(DEFAULT_READ_CHUNK_BYTES):
+                    digest.update(block)
+                if "sha256:" + digest.hexdigest() != selected:
+                    _fail(
+                        "invalid.member-digest",
+                        selected,
+                        "local blob bytes differ from their content address",
+                    )
+                stream.seek(0)
             yield stream
 
 
@@ -2248,6 +2351,7 @@ class VerifiedArtifact:
     total_member_byte_size: int
     total_record_count: int
     local_member_states: Mapping[str, LocalFileState] | None = None
+    member_descriptors: tuple[MemberDescriptor, ...] | None = None
 
 
 @runtime_checkable
@@ -2628,23 +2732,24 @@ def _hash_member(
                     location,
                     "declared payload is absent",
                 )
-            if not isinstance(receipt, ImmutableMemberReceipt):
-                _fail(
-                    "invalid.member-digest",
-                    location,
-                    "member source returned an invalid immutable receipt",
-                )
-            if (
-                receipt.object_key != location
-                or receipt.byte_size != member.byte_size
-                or receipt.sha256 != expected_digest
-            ):
-                _fail(
-                    "invalid.member-digest",
-                    location,
-                    "immutable member receipt differs from its descriptor",
-                )
-            return None
+            if receipt is not None:
+                if not isinstance(receipt, ImmutableMemberReceipt):
+                    _fail(
+                        "invalid.member-digest",
+                        location,
+                        "member source returned an invalid immutable receipt",
+                    )
+                if (
+                    receipt.object_key != location
+                    or receipt.byte_size != member.byte_size
+                    or receipt.sha256 != expected_digest
+                ):
+                    _fail(
+                        "invalid.member-digest",
+                        location,
+                        "immutable member receipt differs from its descriptor",
+                    )
+                return None
     else:
         if blob_source is None or member.blob_ref is None:
             _fail(
@@ -2655,6 +2760,32 @@ def _hash_member(
         selected_source = blob_source
         location = member.blob_ref
         expected_digest = member.blob_ref
+        if isinstance(blob_source, ReceiptBlobSource):
+            try:
+                blob_receipt = blob_source.receipt(location)
+            except MemberNotFoundError:
+                _fail(
+                    "invalid.membership-missing",
+                    location,
+                    "declared payload is absent",
+                )
+            if blob_receipt is not None:
+                if not isinstance(blob_receipt, ImmutableBlobReceipt):
+                    _fail(
+                        "invalid.member-digest",
+                        location,
+                        "blob source returned an invalid immutable receipt",
+                    )
+                if (
+                    blob_receipt.blob_ref != location
+                    or blob_receipt.byte_size != member.byte_size
+                ):
+                    _fail(
+                        "invalid.member-digest",
+                        location,
+                        "immutable blob receipt differs from its descriptor",
+                    )
+                return None
     try:
         with selected_source.open(location) as stream:
             while block := stream.read(DEFAULT_READ_CHUNK_BYTES):
@@ -2892,8 +3023,19 @@ def iter_member_descriptors(
     *,
     manifest_byte_limit: int = DEFAULT_MANIFEST_BYTE_LIMIT,
 ) -> Iterator[MemberDescriptor]:
-    """Re-stream verified member descriptors for product semantic checks."""
+    """Stream verified member descriptors for product semantic checks.
 
+    Yields the descriptors cached on ``artifact`` during admission when
+    present and within ``manifest_byte_limit``; otherwise re-streams them
+    from ``source``.
+    """
+
+    if artifact.member_descriptors is not None and all(
+        reference.byte_size <= manifest_byte_limit
+        for reference in artifact.manifests
+    ):
+        yield from artifact.member_descriptors
+        return
     for reference in artifact.manifests:
         yield from _iter_manifest_members(
             source,
@@ -3026,6 +3168,7 @@ def _admit(
         total_member_byte_size = 0
         total_record_count = 0
         evidence_digests = {item.artifact_digest for item in inputs}
+        cached_members: list[MemberDescriptor] | None = []
         for reference in manifest_references:
             for member in _iter_manifest_members(
                 source,
@@ -3063,6 +3206,11 @@ def _admit(
                 member_count += 1
                 total_member_byte_size += member.byte_size
                 total_record_count += member.record_count or 0
+                if cached_members is not None:
+                    if len(cached_members) < DEFAULT_MEMBER_DESCRIPTOR_CACHE_LIMIT:
+                        cached_members.append(member)
+                    else:
+                        cached_members = None
 
         for index_value, value in enumerate(root.get("knownLimits", ())):
             limit = KnownLimit.from_dict(value, path=f"$/knownLimits/{index_value}")
@@ -3158,6 +3306,9 @@ def _admit(
             total_member_byte_size=total_member_byte_size,
             total_record_count=total_record_count,
             local_member_states=local_member_states,
+            member_descriptors=(
+                tuple(cached_members) if cached_members is not None else None
+            ),
         )
     finally:
         try:
@@ -3241,6 +3392,7 @@ __all__ = [
     "CompositionRelation",
     "DerivationRelation",
     "FramedSection",
+    "ImmutableBlobReceipt",
     "ImmutableMemberReceipt",
     "KnownLimit",
     "LocalBlobSource",
@@ -3254,6 +3406,7 @@ __all__ = [
     "MemberSourceError",
     "PinnedLocalDirectory",
     "Producer",
+    "ReceiptBlobSource",
     "ReceiptMemberSource",
     "SemanticVerifier",
     "Supersedes",
