@@ -18,8 +18,6 @@ from rulespec_artifacts import (
     ROOT_OBJECT_KEY,
     ArtifactInput,
     ArtifactVerificationError,
-    CompositionRelation,
-    DerivationRelation,
     FramedSection,
     ImmutableBlobReceipt,
     ImmutableMemberReceipt,
@@ -48,8 +46,6 @@ from rulespec_artifacts import (
     resources,
     schema_bundle_digest,
     sha256_digest,
-    validate_composition_relation,
-    validate_derivation_relation,
     verify_artifact,
 )
 from rulespec_artifacts import __version__ as PACKAGE_VERSION
@@ -434,62 +430,6 @@ class StringEncodingTests(unittest.TestCase):
 
 
 class ArtifactTests(unittest.TestCase):
-    def test_optional_relation_helpers_do_not_dispatch_on_product_kind(self) -> None:
-        files, _ = artifact_files()
-        root = parse_canonical_json(files[ROOT_OBJECT_KEY])
-        root_manifest = MemberManifestReference.from_dict(
-            root["memberManifests"][0], path="test/reference"
-        )
-        input_artifact = ArtifactInput(
-            "source",
-            "urn:test:source:" + "a" * 64,
-            "sha256:" + "b" * 64,
-        )
-        derivation_root = build_artifact_root(
-            kind="test-output",
-            spec={"profile": "test"},
-            producer=producer(),
-            inputs=(input_artifact,),
-            manifests=(root_manifest,),
-        )
-        files[ROOT_OBJECT_KEY] = canonical_json_bytes(derivation_root)
-        source = MemorySource(files)
-        artifact = admit_artifact(source)
-        digest = "sha256:" + "c" * 64
-        relation = DerivationRelation(
-            "urn:test:processor",
-            "1",
-            digest,
-            "urn:test:policy",
-            "1",
-            digest,
-            digest,
-            "urn:test:partitioning",
-            digest,
-            ("records",),
-        )
-        validate_derivation_relation(artifact, source, relation)
-
-        member_input = ArtifactInput(
-            "member",
-            artifact.pin.logical_id,
-            artifact.pin.artifact_digest,
-        )
-        composition_root = build_artifact_root(
-            kind="test-view",
-            spec={"profile": "test"},
-            producer=producer(),
-            inputs=(member_input,),
-        )
-        composition_source = MemorySource(
-            {ROOT_OBJECT_KEY: canonical_json_bytes(composition_root)}
-        )
-        composition = admit_artifact(composition_source)
-        composition_relation = CompositionRelation(
-            "urn:test:merge", "1", digest, ("score", "id")
-        )
-        validate_composition_relation(composition, composition_relation)
-
     def test_unknown_product_kind_is_admitted(self) -> None:
         files, _ = artifact_files()
         admitted = admit_artifact(MemorySource(files))
@@ -1218,53 +1158,208 @@ class ArtifactTests(unittest.TestCase):
             self.assertTrue((retained / "tombstone").is_dir())
             self.assertTrue(parent.is_symlink())
 
-    def test_expected_index_uses_location_key_for_admission_updates(self) -> None:
+    def test_admission_uses_in_memory_index_without_sqlite_and_preserves_close_semantics(
+        self,
+    ) -> None:
         files, _ = artifact_files()
-        statements: list[str] = []
-        connect = sqlite3.connect
-
-        def traced_connect(
-            database: str | Path, *, check_same_thread: bool
-        ) -> sqlite3.Connection:
-            connection = connect(database, check_same_thread=check_same_thread)
-            connection.set_trace_callback(statements.append)
-            return connection
-
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory) / "artifact"
+            scratch = Path(directory) / "unused-scratch"
             for key, raw in files.items():
                 target = root / key
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(raw)
-            with patch.object(sqlite3, "connect", traced_connect):
-                admitted = admit_artifact(LocalMemberSource(root))
+            with patch.object(
+                sqlite3,
+                "connect",
+                side_effect=AssertionError("admission must not open a SQLite DB"),
+            ):
+                admitted = admit_artifact(
+                    LocalMemberSource(root),
+                    scratch_directory=scratch,
+                )
+            self.assertFalse(scratch.exists())
             states = admitted.local_member_states
             assert states is not None
-            try:
-                self.assertEqual(list(states), ["records/a.jsonl"])
-                self.assertEqual(states["records/a.jsonl"].size, len(files["records/a.jsonl"]))
-                connection = states._open_connection()
-                connection.set_trace_callback(None)
+            self.assertEqual(list(states), ["records/a.jsonl"])
+            self.assertEqual(len(states), 1)
+            self.assertEqual(
+                states["records/a.jsonl"].size,
+                len(files["records/a.jsonl"]),
+            )
+            self.assertEqual(
+                states.get("records/a.jsonl"),
+                states["records/a.jsonl"],
+            )
+            self.assertIsNone(states.get("records/missing.jsonl"))
+            with self.assertRaises(KeyError):
+                _ = states["records/missing.jsonl"]
 
-                def plan_for(statement: str) -> str:
-                    return " ".join(
-                        str(row[-1])
-                        for row in connection.execute(f"EXPLAIN QUERY PLAN {statement}")
-                    )
+            states.close()
+            states.close()  # Idempotent close.
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                len(states)
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                list(states)
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                _ = states["records/a.jsonl"]
 
-                updates = [sql for sql in statements if sql.startswith("UPDATE expected")]
-                self.assertEqual(len(updates), len(files) + 1)
-                for sql in updates:
-                    with self.subTest(sql=sql):
-                        plan = plan_for(sql)
-                        self.assertIn("SEARCH expected USING INDEX", plan)
-                        self.assertIn("(location_key=?)", plan)
+    def test_in_memory_admission_refuses_overlaps_duplicates_and_deterministic_missing(
+        self,
+    ) -> None:
+        payload_a = b'{"id":"a"}\n'
+        payload_b = b'{"id":"b"}\n'
+        desc_a = describe_member_from_receipt(
+            object_key="records/a.jsonl",
+            role="records",
+            media_type="application/jsonl",
+            byte_size=len(payload_a),
+            sha256=sha256_digest(payload_a),
+            record_count=1,
+        )
+        desc_b = describe_member_from_receipt(
+            object_key="records/b.jsonl",
+            role="records",
+            media_type="application/jsonl",
+            byte_size=len(payload_b),
+            sha256=sha256_digest(payload_b),
+            record_count=1,
+        )
 
-                lookup = [sql for sql in statements if sql.startswith("SELECT device, inode")]
-                self.assertEqual(len(lookup), 1)
-                self.assertIn("USING INDEX expected_object_key", plan_for(lookup[0]))
-            finally:
-                states.close()
+        # 1. Duplicate payload across two manifests fails with invalid.manifest.
+        ref1, raw1 = MemberManifestReference.for_members(
+            scope_kind="partition",
+            scope_id="p1",
+            object_key="manifests/p1.json",
+            members=(desc_a,),
+        )
+        ref2, raw2 = MemberManifestReference.for_members(
+            scope_kind="partition",
+            scope_id="p2",
+            object_key="manifests/p2.json",
+            members=(desc_a,),
+        )
+        overlap_root = build_artifact_root(
+            kind="test-artifact",
+            spec={"profile": "1"},
+            producer=producer(),
+            manifests=(ref1, ref2),
+        )
+        overlap_files = {
+            ROOT_OBJECT_KEY: canonical_json_bytes(overlap_root),
+            ref1.object_key: raw1,
+            ref2.object_key: raw2,
+            "records/a.jsonl": payload_a,
+        }
+        overlap_result = verify_artifact(MemorySource(overlap_files))
+        self.assertEqual(overlap_result.code, "invalid.manifest")
+        self.assertEqual(overlap_result.issues[0].path, "records/a.jsonl")
+
+        # 2. Duplicate manifest object_key across distinct scopes fails with invalid.manifest.
+        dup_m1, raw_m = MemberManifestReference.for_members(
+            scope_kind="partition",
+            scope_id="p1",
+            object_key="manifests/shared.json",
+            members=(),
+        )
+        dup_m2, _ = MemberManifestReference.for_members(
+            scope_kind="partition",
+            scope_id="p2",
+            object_key="manifests/shared.json",
+            members=(),
+        )
+        dup_manifest_root = build_artifact_root(
+            kind="test-artifact",
+            spec={"profile": "1"},
+            producer=producer(),
+            manifests=(dup_m1, dup_m2),
+        )
+        dup_manifest_result = verify_artifact(
+            MemorySource(
+                {
+                    ROOT_OBJECT_KEY: canonical_json_bytes(dup_manifest_root),
+                    "manifests/shared.json": raw_m,
+                }
+            )
+        )
+        self.assertEqual(dup_manifest_result.code, "invalid.manifest")
+        self.assertEqual(dup_manifest_result.issues[0].path, "manifests/shared.json")
+
+        # 3. Duplicate external blobRef across manifests fails with invalid.manifest.
+        blob_desc = describe_member_from_receipt(
+            blob_ref=sha256_digest(payload_a),
+            role="records",
+            media_type="application/jsonl",
+            byte_size=len(payload_a),
+            record_count=1,
+        )
+        bref1, braw1 = MemberManifestReference.for_members(
+            scope_kind="partition",
+            scope_id="b1",
+            object_key="manifests/b1.json",
+            members=(blob_desc,),
+        )
+        bref2, braw2 = MemberManifestReference.for_members(
+            scope_kind="partition",
+            scope_id="b2",
+            object_key="manifests/b2.json",
+            members=(blob_desc,),
+        )
+        dup_blob_root = build_artifact_root(
+            kind="test-artifact",
+            spec={"profile": "1"},
+            producer=producer(),
+            manifests=(bref1, bref2),
+        )
+        dup_blob_result = verify_artifact(
+            MemorySource(
+                {
+                    ROOT_OBJECT_KEY: canonical_json_bytes(dup_blob_root),
+                    bref1.object_key: braw1,
+                    bref2.object_key: braw2,
+                }
+            ),
+            blob_source=MemorySource({sha256_digest(payload_a): payload_a}),
+        )
+        self.assertEqual(dup_blob_result.code, "invalid.manifest")
+        self.assertEqual(dup_blob_result.issues[0].path, sha256_digest(payload_a))
+
+        # 4. Duplicate key yielded by source.keys() fails with invalid.membership-extra,
+        # and multiple missing files deterministically report the lowest object_key.
+        both_ref, both_raw = MemberManifestReference.for_members(
+            scope_kind="global",
+            scope_id="all",
+            object_key="manifests/all.json",
+            members=(desc_a, desc_b),
+        )
+        both_root = build_artifact_root(
+            kind="test-artifact",
+            spec={"profile": "1"},
+            producer=producer(),
+            manifests=(both_ref,),
+        )
+        base_files = {
+            ROOT_OBJECT_KEY: canonical_json_bytes(both_root),
+            both_ref.object_key: both_raw,
+            "records/a.jsonl": payload_a,
+            "records/b.jsonl": payload_b,
+        }
+
+        class DuplicateKeySource(MemorySource):
+            def keys(self) -> tuple[str, ...]:
+                return (*super().keys(), "records/a.jsonl")
+
+        dup_key_result = verify_artifact(DuplicateKeySource(base_files))
+        self.assertEqual(dup_key_result.code, "invalid.membership-extra")
+        self.assertEqual(dup_key_result.issues[0].path, "records/a.jsonl")
+
+        missing_both = {
+            ROOT_OBJECT_KEY: base_files[ROOT_OBJECT_KEY],
+            both_ref.object_key: both_raw,
+        }
+        missing_result = verify_artifact(MemorySource(missing_both))
+        self.assertEqual(missing_result.code, "invalid.membership-missing")
+        self.assertEqual(missing_result.issues[0].path, "records/a.jsonl")
 
 
 if __name__ == "__main__":
