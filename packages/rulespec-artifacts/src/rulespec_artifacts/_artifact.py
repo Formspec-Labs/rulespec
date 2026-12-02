@@ -28,6 +28,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol, Self, runtime_checkable
 
+from ._bounded_json import (
+    MAX_DEPTH,
+    MAX_INTEGER_DIGITS,
+    JsonBoundError,
+    _first_excess,
+    _parse_int as _parse_bounded_int,
+    _too_deep,
+    loads as _bounded_json_loads,
+)
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - the local adapter fails closed off POSIX.
@@ -471,13 +481,14 @@ def parse_canonical_json(
     """Parse byte-exact canonical JSON.
 
     Raises:
-        ArtifactVerificationError: The bytes are invalid or noncanonical.
+        ArtifactVerificationError: The bytes are invalid, exceed the JSON
+            nesting or integer-digit bounds, or are noncanonical.
     """
 
     if raw.startswith(b"\xef\xbb\xbf"):
         _fail(code, path, "a UTF-8 byte order mark is forbidden")
     try:
-        value = json.loads(
+        value = _bounded_json_loads(
             raw.decode("utf-8"),
             object_pairs_hook=_reject_duplicate_keys,
             parse_float=_reject_float,
@@ -488,6 +499,14 @@ def parse_canonical_json(
         if error.issue.code == code and error.issue.path == path:
             raise
         _fail(code, path, error.issue.message)
+    except JsonBoundError as error:
+        _fail(code, path, str(error))
+    except RecursionError:
+        _fail(
+            code,
+            path,
+            "JSON nesting exhausted the interpreter's recursion limit",
+        )
     except (UnicodeError, json.JSONDecodeError, ValueError) as error:
         _fail(code, path, f"invalid JSON: {error}")
     if encoded != raw:
@@ -501,8 +520,9 @@ def parse_admitted_json(
     """Parse one row of an artifact whose member digest has already been checked.
 
     Same refusals as :func:`parse_canonical_json` at parse time -- byte order
-    mark, invalid UTF-8, duplicate keys, floats, and the JSON constants -- but
-    it does not re-encode the parsed value to prove the bytes were canonical.
+    mark, invalid UTF-8, bounded nesting depth and integer width, duplicate
+    keys, floats, and the JSON constants -- but it does not re-encode the
+    parsed value to prove the bytes were canonical.
 
     That proof belongs to the build gate. Admission has already streamed this
     member, hashed it, and refused it unless the bytes matched the digest the
@@ -521,7 +541,7 @@ def parse_admitted_json(
     if raw.startswith(b"\xef\xbb\xbf"):
         _fail(code, path, "a UTF-8 byte order mark is forbidden")
     try:
-        return json.loads(
+        return _bounded_json_loads(
             raw.decode("utf-8"),
             object_pairs_hook=_reject_duplicate_keys,
             parse_float=_reject_float,
@@ -531,6 +551,8 @@ def parse_admitted_json(
         if error.issue.code == code and error.issue.path == path:
             raise
         _fail(code, path, error.issue.message)
+    except JsonBoundError as error:
+        _fail(code, path, str(error))
     except (UnicodeError, json.JSONDecodeError, ValueError) as error:
         _fail(code, path, f"invalid JSON: {error}")
 
@@ -2003,6 +2025,7 @@ class _CanonicalArrayStream:
         utf8 = codecs.getincrementaldecoder("utf-8")()
         decoder = json.JSONDecoder(
             object_pairs_hook=_reject_duplicate_keys,
+            parse_int=_parse_bounded_int,
             parse_float=_reject_float,
             parse_constant=_reject_constant,
         )
@@ -2087,10 +2110,21 @@ class _CanonicalArrayStream:
                         pass
                 start = position
                 while True:
+                    excess = _first_excess(buffer, start=position, single_value=True)
+                    if excess is not None:
+                        _fail("invalid.manifest", self._path, _too_deep(excess))
                     try:
                         value, end = decoder.raw_decode(buffer, position)
                     except ArtifactVerificationError as error:
                         _fail("invalid.manifest", self._path, error.issue.message)
+                    except JsonBoundError as error:
+                        _fail("invalid.manifest", self._path, str(error))
+                    except RecursionError:
+                        _fail(
+                            "invalid.manifest",
+                            self._path,
+                            "JSON nesting exhausted the interpreter's recursion limit",
+                        )
                     except (json.JSONDecodeError, ValueError) as error:
                         if fill():
                             continue
@@ -2105,6 +2139,12 @@ class _CanonicalArrayStream:
                     expected = canonical_json_bytes(value).decode("utf-8")
                 except ArtifactVerificationError as error:
                     _fail("invalid.manifest", self._path, error.issue.message)
+                except RecursionError:
+                    _fail(
+                        "invalid.manifest",
+                        self._path,
+                        "JSON nesting exhausted the interpreter's recursion limit",
+                    )
                 if expected != raw_value:
                     _fail(
                         "invalid.manifest",
@@ -3044,6 +3084,8 @@ __all__ = [
     "DIAGNOSTIC_CODES",
     "FORMAT",
     "FORMAT_VERSION",
+    "MAX_DEPTH",
+    "MAX_INTEGER_DIGITS",
     "ROOT_OBJECT_KEY",
     "ArtifactInput",
     "ArtifactPin",
@@ -3052,6 +3094,7 @@ __all__ = [
     "FramedSection",
     "ImmutableBlobReceipt",
     "ImmutableMemberReceipt",
+    "JsonBoundError",
     "KnownLimit",
     "LocalBlobSource",
     "LocalFileState",
