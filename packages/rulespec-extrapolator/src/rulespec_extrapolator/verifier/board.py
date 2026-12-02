@@ -127,11 +127,7 @@ def detection_at_false_alarm_ceiling(
     Uses float-safe ``math.floor(ceiling * n + 1e-9)`` so exact rational
     budgets like ``0.10 * 30`` never underflow to 2 due to IEEE-754 rounding.
     """
-    if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)):
-        raise VerifierBoardError("false_alarm_ceiling must be a finite number in [0, 1]")
-    ceil_val = float(ceiling)
-    if not math.isfinite(ceil_val) or not (0.0 <= ceil_val <= 1.0):
-        raise VerifierBoardError("false_alarm_ceiling must lie in [0, 1]")
+    ceil_val = _validate_unit_score(ceiling, "false_alarm_ceiling")
     if not defective_scores or not control_scores:
         return None
     defs = [_validate_unit_score(s, "defective score") for s in defective_scores]
@@ -330,7 +326,7 @@ def judge_call_to_run_row(
 
     payload = call.payload
     verdict = payload.get("verdict")
-    if verdict not in {"pass", "flag"}:
+    if not isinstance(verdict, str) or verdict not in {"pass", "flag"}:
         raise VerifierBoardError(
             f"judge call for {case_id!r} produced invalid verdict {verdict!r}"
         )
@@ -472,7 +468,8 @@ def _verify_suite_block(suite_block: Any, label: str) -> dict[str, Any]:
             or not ci["case_id"]
             or not isinstance(ci.get("pair_id"), str)
             or not ci["pair_id"]
-            or ci.get("role") not in {"control", "defective"}
+            or not isinstance(ci.get("role"), str)
+            or ci["role"] not in {"control", "defective"}
             or not isinstance(ci.get("defect_kind"), str)
             or not ci["defect_kind"]
             or not isinstance(ci.get("provision_sha256"), str)
@@ -532,13 +529,7 @@ def fold_verifier_board(
     """
     if not runs:
         raise VerifierBoardError("at least one verifier run is required")
-    if isinstance(false_alarm_ceiling, bool) or not isinstance(
-        false_alarm_ceiling, (int, float)
-    ):
-        raise VerifierBoardError("false_alarm_ceiling must be a number in [0, 1]")
-    ceil_val = float(false_alarm_ceiling)
-    if not math.isfinite(ceil_val) or not (0.0 <= ceil_val <= 1.0):
-        raise VerifierBoardError("false_alarm_ceiling must lie in [0, 1]")
+    ceil_val = _validate_unit_score(false_alarm_ceiling, "false_alarm_ceiling")
 
     reference_suite = (
         _verify_suite_block(suite, "reference suite")
@@ -566,7 +557,7 @@ def fold_verifier_board(
             if not isinstance(case_obj, dict):
                 raise VerifierBoardError("reference suite cases entry must be a JSON object")
             cid = case_obj.get("case_id")
-            if cid not in case_by_id:
+            if not isinstance(cid, str) or cid not in case_by_id:
                 raise VerifierBoardError(
                     f"reference suite cases contains unknown case_id {cid!r}"
                 )
@@ -628,7 +619,7 @@ def fold_verifier_board(
             if not isinstance(row, dict):
                 raise VerifierBoardError(f"runner {runner_name!r} rows[{row_idx}] must be an object")
             cid = row.get("case_id")
-            if cid not in case_by_id:
+            if not isinstance(cid, str) or cid not in case_by_id:
                 raise VerifierBoardError(f"runner {runner_name!r} references unknown case_id {cid!r}")
             if cid in rows_by_case:
                 raise VerifierBoardError(f"runner {runner_name!r} has duplicate row for {cid!r}")
@@ -686,7 +677,7 @@ def fold_verifier_board(
                     same_family_count += 1
 
             verdict = row.get("verdict")
-            if verdict not in {"pass", "flag", "error"}:
+            if not isinstance(verdict, str) or verdict not in {"pass", "flag", "error"}:
                 raise VerifierBoardError(
                     f"runner {runner_name!r} row {cid!r} has invalid verdict {verdict!r}"
                 )

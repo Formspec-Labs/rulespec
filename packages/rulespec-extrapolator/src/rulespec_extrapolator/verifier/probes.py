@@ -265,11 +265,23 @@ def _collect_extracted_surfaces(
     def _scan_typed_scalar(
         value: Any,
         *,
+        path: str,
         role_name: Any = None,
         unit: Any = None,
         monetary_hint: bool = False,
+        allow_bool: bool = False,
     ) -> bool:
+        if value is None or value == "":
+            return False
         if isinstance(value, bool):
+            if allow_bool:
+                return False
+            malformed.append(f"{path} must be a string or number, got bool")
+            return False
+        if not isinstance(value, (int, float, str)):
+            malformed.append(
+                f"{path} must be a string or number, got {type(value).__name__}"
+            )
             return False
         extracted_decs: list[Decimal] = []
         found_any = False
@@ -344,6 +356,40 @@ def _collect_extracted_surfaces(
             return False
         return _scan_text(val)
 
+    def _scan_structured_collections(record: dict[str, Any], rec_path: str) -> bool:
+        found = False
+        for tv_idx, tv in enumerate(
+            _require_optional_list(record, "typed_values", rec_path)
+        ):
+            if not isinstance(tv, dict):
+                malformed.append(
+                    f"{rec_path}.typed_values[{tv_idx}] is not an object"
+                )
+                continue
+            if _scan_typed_scalar(
+                tv.get("value"),
+                path=f"{rec_path}.typed_values[{tv_idx}].value",
+                role_name=tv.get("name"),
+                unit=tv.get("unit"),
+                monetary_hint=_unit_is_monetary(tv.get("unit")),
+                allow_bool=False,
+            ):
+                found = True
+        for ep_idx, ep in enumerate(
+            _require_optional_list(record, "effective_periods", rec_path)
+        ):
+            if not isinstance(ep, dict):
+                malformed.append(
+                    f"{rec_path}.effective_periods[{ep_idx}] is not an object"
+                )
+                continue
+            ep_path = f"{rec_path}.effective_periods[{ep_idx}]"
+            start_found = _scan_optional_str_field(ep, "start", ep_path)
+            end_found = _scan_optional_str_field(ep, "end", ep_path)
+            if start_found or end_found:
+                found = True
+        return found
+
     valid_claims = 0
     claim_collection: str | None = None
     if isinstance(artifact.get("accepted"), list):
@@ -361,34 +407,8 @@ def _collect_extracted_surfaces(
             for field in ("summary", "logic_text", "scope_text", "choice_text"):
                 if _scan_optional_str_field(claim, field, claim_path):
                     substantive = True
-            for tv_idx, tv in enumerate(
-                _require_optional_list(claim, "typed_values", claim_path)
-            ):
-                if not isinstance(tv, dict):
-                    malformed.append(
-                        f"{claim_path}.typed_values[{tv_idx}] is not an object"
-                    )
-                    continue
-                if _scan_typed_scalar(
-                    tv.get("value"),
-                    role_name=tv.get("name"),
-                    unit=tv.get("unit"),
-                    monetary_hint=_unit_is_monetary(tv.get("unit")),
-                ):
-                    substantive = True
-            for ep_idx, ep in enumerate(
-                _require_optional_list(claim, "effective_periods", claim_path)
-            ):
-                if not isinstance(ep, dict):
-                    malformed.append(
-                        f"{claim_path}.effective_periods[{ep_idx}] is not an object"
-                    )
-                    continue
-                ep_path = f"{claim_path}.effective_periods[{ep_idx}]"
-                start_found = _scan_optional_str_field(ep, "start", ep_path)
-                end_found = _scan_optional_str_field(ep, "end", ep_path)
-                if start_found or end_found:
-                    substantive = True
+            if _scan_structured_collections(claim, claim_path):
+                substantive = True
             if substantive:
                 valid_claims += 1
             else:
@@ -416,15 +436,19 @@ def _collect_extracted_surfaces(
             substantive = False
             rule_name = rule.get("name") or rule.get("id")
             unit = rule.get("unit")
-            for field in ("formula", "description", "summary"):
+            for field in ("formula", "logic_text", "scope_text", "description", "summary"):
                 if _scan_optional_str_field(rule, field, rule_path):
                     substantive = True
             if _scan_typed_scalar(
                 rule.get("value"),
+                path=f"{rule_path}.value",
                 role_name=rule_name,
                 unit=unit,
                 monetary_hint=_unit_is_monetary(unit),
+                allow_bool=True,
             ):
+                substantive = True
+            if _scan_structured_collections(rule, rule_path):
                 substantive = True
             for v_idx, version in enumerate(
                 _require_optional_list(rule, "versions", rule_path)
@@ -437,9 +461,11 @@ def _collect_extracted_surfaces(
                 formula_found = _scan_optional_str_field(version, "formula", v_path)
                 val_found = _scan_typed_scalar(
                     version.get("value"),
+                    path=f"{v_path}.value",
                     role_name=rule_name,
                     unit=unit,
                     monetary_hint=_unit_is_monetary(unit),
+                    allow_bool=True,
                 )
                 if eff_found or formula_found or val_found:
                     substantive = True

@@ -1928,3 +1928,461 @@ def test_r2_grounding_probes_scan_end_dates_version_formulas_and_validate_list_t
         res_bad = evaluate_grounding_probe(neg, bad_container)
         assert res_bad.passed is False
         assert any("must be a list" in r for r in res_bad.reasons)
+
+
+def test_r3_temporal_mutations_reject_invalid_xsd_duration_weeks_and_inverted_periods():
+    # 1. W3C xsd:duration has NO 'W' designator: when days, months, and years all appear
+    # in the provision, mutator MUST refuse (never emit 'P30W').
+    all_ymd_prov = (
+        "Applicants must file within 30 days; annual reports cover 12 months "
+        "each calendar year."
+    )
+    dur_book = {
+        "accepted": [
+            {
+                "id": "c-dur",
+                "typed_values": [
+                    {
+                        "name": "filing_window",
+                        "quote": "within 30 days",
+                        "value": "P30D",
+                        "datatype": "xsd:duration",
+                        "comparator": "within",
+                        "unit": "days",
+                        "anchor": "",
+                    }
+                ],
+            }
+        ]
+    }
+    assert mutate_artifact(dur_book, all_ymd_prov, "date_or_period_shifted", seed=0) is None
+
+    # audit_mutation_pair ALSO rejects a forged P30D -> P30W xsd:duration edit.
+    ctrl_view = project_judge_artifact(dur_book)
+    bad_week_view = deepcopy(ctrl_view)
+    bad_week_view["claims"][0]["typed_values"][0]["value"] = "P30W"
+    week_errs = audit_mutation_pair(
+        control=ctrl_view,
+        defective=bad_week_view,
+        provision_window=all_ymd_prov,
+        kind="date_or_period_shifted",
+        locator=Locator(
+            collection="claims",
+            index=0,
+            target_id="c-dur",
+            field_path="claims[0].typed_values[0].value",
+            kind="date_or_period_shifted",
+            original="P30D",
+            mutated="P30W",
+            is_generic_field=False,
+        ),
+    )
+    assert any("xsd:duration" in e for e in week_errs), f"expected xsd:duration rejection, got {week_errs}"
+
+    # When a valid W3C swap ('months' -> P30M) is unused, mutation succeeds and stays valid.
+    days_years_prov = "Applicants must file within 30 days each calendar year."
+    mut_ok = mutate_artifact(dur_book, days_years_prov, "date_or_period_shifted", seed=0)
+    assert mut_ok is not None
+    assert mut_ok.defective["claims"][0]["typed_values"][0]["value"] == "P30M"
+    assert (
+        audit_mutation_pair(
+            control=mut_ok.control,
+            defective=mut_ok.defective,
+            provision_window=mut_ok.provision_window,
+            kind="date_or_period_shifted",
+            locator=mut_ok.locator,
+            support_span=mut_ok.support_span,
+        )
+        == []
+    )
+
+    # 2. Bounded effective period: shifting start forward must NEVER invert start > end.
+    start_only_prov = "Coverage begins on 2026-06-01 for the summer pilot."
+    bounded_start_only = {
+        "accepted": [
+            {
+                "id": "c-bounded",
+                "effective_periods": [
+                    {
+                        "quote": "begins on 2026-06-01",
+                        "start": "2026-06-01",
+                        "end": "2026-06-30",
+                    }
+                ],
+            }
+        ]
+    }
+    assert (
+        mutate_artifact(bounded_start_only, start_only_prov, "date_or_period_shifted", seed=0)
+        is None
+    )
+
+    # When both endpoints are stated, only 'end' can shift forward (never 'start').
+    both_ends_prov = "Coverage applies from 2026-06-01 through 2026-06-30."
+    bounded_both = {
+        "accepted": [
+            {
+                "id": "c-bounded-both",
+                "effective_periods": [
+                    {
+                        "quote": "from 2026-06-01 through 2026-06-30",
+                        "start": "2026-06-01",
+                        "end": "2026-06-30",
+                    }
+                ],
+            }
+        ]
+    }
+    for seed in range(6):
+        mut_end = mutate_artifact(bounded_both, both_ends_prov, "date_or_period_shifted", seed=seed)
+        assert mut_end is not None
+        assert mut_end.locator.field_path == "claims[0].effective_periods[0].end"
+        assert mut_end.defective["claims"][0]["effective_periods"][0]["start"] == "2026-06-01"
+        assert mut_end.defective["claims"][0]["effective_periods"][0]["end"] == "2027-06-30"
+
+    # Manual inverted period (2027-06-01 .. 2026-06-30) is rejected by audit_mutation_pair.
+    ctrl_bounded = project_judge_artifact(bounded_both)
+    inverted_def = deepcopy(ctrl_bounded)
+    inverted_def["claims"][0]["effective_periods"][0]["start"] = "2027-06-01"
+    inv_errs = audit_mutation_pair(
+        control=ctrl_bounded,
+        defective=inverted_def,
+        provision_window=both_ends_prov,
+        kind="date_or_period_shifted",
+        locator=Locator(
+            collection="claims",
+            index=0,
+            target_id="c-bounded-both",
+            field_path="claims[0].effective_periods[0].start",
+            kind="date_or_period_shifted",
+            original="2026-06-01",
+            mutated="2027-06-01",
+            is_generic_field=False,
+        ),
+    )
+    assert any("ends before it starts" in e for e in inv_errs), f"got {inv_errs}"
+
+
+def test_r3_unquoted_rules_and_audit_require_clause_bound_surviving_support_span():
+    unrelated_opening = (
+        "Administrative Notice (2026-04-06): An applicant must pay a filing fee "
+        "when gross assets exceed $60,000.00. "
+    )
+    operative_middle = (
+        "Effective 2026-04-06, taxable income for program eligibility cannot exceed $60,000.00."
+    )
+    full_prov = (
+        unrelated_opening
+        + ("Procedural administrative schedule paragraph. " * 15)
+        + operative_middle
+        + (" Closing administrative schedule paragraph. " * 15)
+        + "Signed by agency counsel."
+    )
+    trunc = truncate_provision(full_prov, 280)
+    assert operative_middle not in trunc
+    assert "2026-04-06" in trunc and "60,000.00" in trunc
+
+    unquoted_amount = {
+        "rules": [{"name": "income_cap", "entity": "applicant", "value": 60000}]
+    }
+    unquoted_date = {
+        "rules": [
+            {
+                "name": "income_eligibility",
+                "entity": "applicant",
+                "versions": [{"effective_from": "2026-04-06"}],
+            }
+        ]
+    }
+    opaque_unquoted = {"rules": [{"name": "r1", "value": 60000}]}
+
+    # Truncated window with unrelated $60,000 / 2026-04-06 refuses all three unquoted rules.
+    assert (
+        mutate_artifact(unquoted_amount, full_prov, "amount_threshold_edited", seed=0, provision_chars=280)
+        is None
+    )
+    assert (
+        mutate_artifact(unquoted_date, full_prov, "date_or_period_shifted", seed=0, provision_chars=280)
+        is None
+    )
+    assert (
+        mutate_artifact(opaque_unquoted, full_prov, "amount_threshold_edited", seed=0, provision_chars=280)
+        is None
+    )
+    # Even without truncation, the unrelated opening clause alone cannot qualify income rules.
+    assert (
+        mutate_artifact(unquoted_amount, unrelated_opening, "amount_threshold_edited", seed=0)
+        is None
+    )
+    assert (
+        mutate_artifact(unquoted_date, unrelated_opening, "date_or_period_shifted", seed=0)
+        is None
+    )
+
+    # With full provision, both rules bind to the operative income clause and carry support_span.
+    mut_amt = mutate_artifact(
+        unquoted_amount, full_prov, "amount_threshold_edited", seed=0, provision_chars=5000
+    )
+    mut_dt = mutate_artifact(
+        unquoted_date, full_prov, "date_or_period_shifted", seed=0, provision_chars=5000
+    )
+    assert mut_amt is not None and "income" in mut_amt.support_span.lower()
+    assert mut_dt is not None and "income" in mut_dt.support_span.lower()
+    assert (
+        audit_mutation_pair(
+            control=mut_amt.control,
+            defective=mut_amt.defective,
+            provision_window=mut_amt.provision_window,
+            kind="amount_threshold_edited",
+            locator=mut_amt.locator,
+            support_span=mut_amt.support_span,
+        )
+        == []
+    )
+    assert (
+        audit_mutation_pair(
+            control=mut_dt.control,
+            defective=mut_dt.defective,
+            provision_window=mut_dt.provision_window,
+            kind="date_or_period_shifted",
+            locator=mut_dt.locator,
+            support_span=mut_dt.support_span,
+        )
+        == []
+    )
+
+    # Auditing against the unrelated opening (with OR without support_span) fails closed.
+    assert audit_mutation_pair(
+        control=mut_amt.control,
+        defective=mut_amt.defective,
+        provision_window=unrelated_opening,
+        kind="amount_threshold_edited",
+        locator=mut_amt.locator,
+    )
+    assert audit_mutation_pair(
+        control=mut_dt.control,
+        defective=mut_dt.defective,
+        provision_window=unrelated_opening,
+        kind="date_or_period_shifted",
+        locator=mut_dt.locator,
+    )
+    assert any(
+        "support_span" in e
+        for e in audit_mutation_pair(
+            control=mut_amt.control,
+            defective=mut_amt.defective,
+            provision_window=trunc,
+            kind="amount_threshold_edited",
+            locator=mut_amt.locator,
+            support_span=mut_amt.support_span,
+        )
+    )
+
+    # Quoted RuleSpec rule also enforces surviving quote and carries support_span into suite metadata.
+    quoted_rule = {
+        "rules": [
+            {
+                "name": "r1",
+                "quote": operative_middle,
+                "value": 60000,
+            }
+        ]
+    }
+    assert (
+        mutate_artifact(quoted_rule, full_prov, "amount_threshold_edited", seed=0, provision_chars=280)
+        is None
+    )
+    suite = build_mutation_suite(
+        "Span Bound Suite",
+        [{"source_id": "s1", "provision_text": full_prov, "artifact": quoted_rule}],
+        seed=0,
+        per_kind=1,
+        provision_chars=5000,
+        kinds=("amount_threshold_edited",),
+    )
+    def_case = [c for c in suite["cases"] if c["role"] == "defective"][0]
+    assert def_case["support_span"] == operative_middle
+    assert "quote" not in def_case["artifact_json"]
+    assert "support_span" not in def_case["artifact_json"]
+
+
+def test_r3_malformed_schema_definitions_large_configs_and_direct_board_verdicts():
+    transport_calls: list[JudgeTransportRequest] = []
+
+    def transport(req: JudgeTransportRequest) -> JudgeTransportResponse:
+        transport_calls.append(req)
+        return JudgeTransportResponse(
+            text='{"verdict": "pass", "confidence": 0.9, "findings": []}'
+        )
+
+    harness = CrossFamilyJudgeHarness(
+        judge_model="claude-sonnet-5-5",
+        generator_model="gpt-5.6-luna",
+        transport=transport,
+    )
+
+    # Malformed caller schema definitions fail closed as config_error before transport.
+    malformed_schemas = [
+        {"enum": 1},
+        {"enum": []},
+        {"required": [[]]},
+        {"type": 123},
+        {"type": ["not_a_type"]},
+        {"minimum": "zero"},
+        {"minimum": 10**400},
+        {"minLength": True},
+        {"minLength": 5, "maxLength": 2},
+        {"properties": {"verdict": {"enum": 42}}},
+        {"items": "not-an-object"},
+    ]
+    for bad_schema in malformed_schemas:
+        call = harness.call(
+            system="s",
+            provision_text="p",
+            user_prompt="u",
+            schema=bad_schema,
+        )
+        assert not call.ok
+        assert call.error is not None and call.error.type == "config_error"
+    assert transport_calls == []
+
+    # Oversized escalate_below fails closed as config_error (never OverflowError).
+    huge_harness = CrossFamilyJudgeHarness(
+        judge_model="claude-sonnet-5-5",
+        generator_model="gpt-5.6-luna",
+        transport=transport,
+        escalate_below=10**400,  # type: ignore[arg-type]
+    )
+    huge_call = huge_harness.call(
+        system="s",
+        provision_text="p",
+        user_prompt="u",
+        schema={"type": "object"},
+    )
+    assert not huge_call.ok and huge_call.error is not None
+    assert huge_call.error.type == "config_error"
+    assert transport_calls == []
+
+    # Oversized false_alarm_ceiling fails with VerifierBoardError (never OverflowError).
+    with pytest.raises(VerifierBoardError, match="overflows"):
+        detection_at_false_alarm_ceiling([0.9], [0.1], ceiling=10**400)  # type: ignore[arg-type]
+
+    item = _rich_extrapolator_item()
+    suite = build_mutation_suite(
+        "Direct Boundary Suite", [item], seed=1, per_kind=1, kinds=("modality_flipped",)
+    )
+    ctrl_case = [c for c in suite["cases"] if c["role"] == "control"][0]
+
+    # Direct unhashable verdicts in judge_call_to_run_row and fold_verifier_board raise VerifierBoardError.
+    from rulespec_extrapolator.verifier.judge import JudgeCall
+
+    for bad_verdict in ([], {}):
+        bad_call = JudgeCall(
+            payload={"verdict": bad_verdict, "confidence": 0.9, "findings": []},
+            model="claude-sonnet-5-5",
+            escalated=False,
+            tokens=TokenCounts(),
+            provision_window=ctrl_case["provision_window"],
+            artifact_sha256=ctrl_case["artifact_sha256"],
+        )
+        with pytest.raises(VerifierBoardError, match="invalid verdict"):
+            judge_call_to_run_row(ctrl_case, bad_call)
+
+    rows = _make_run_rows(suite, control_score=0.1, def_score=0.9)
+    run_valid = build_verifier_run(
+        runner_name="valid-runner",
+        runner_identity={"model": "claude-sonnet-5-5"},
+        suite=suite,
+        rows=rows,
+    )
+    with pytest.raises(VerifierBoardError, match="overflows"):
+        fold_verifier_board([run_valid], suite=suite, false_alarm_ceiling=10**400)  # type: ignore[arg-type]
+
+    for bad_verdict in ([], {}):
+        bad_run = deepcopy(run_valid)
+        bad_run["rows"][0]["verdict"] = bad_verdict
+        with pytest.raises(VerifierBoardError, match="invalid verdict"):
+            fold_verifier_board([bad_run], suite=suite)
+
+    bad_cid_run = deepcopy(run_valid)
+    bad_cid_run["rows"][0]["case_id"] = []
+    with pytest.raises(VerifierBoardError, match="unknown case_id"):
+        fold_verifier_board([bad_cid_run], suite=suite)
+
+
+def test_r3_grounding_probes_cover_malformed_typed_scalars_and_rule_collections():
+    probes = {p.id: p for p in load_grounding_probes()}
+    neg = probes["separate_regulation_negative_control"]
+    rec = probes["post_cutoff_recency_probe"]
+
+    # 1. Malformed typed scalar alongside a clean substantive summary MUST fail closed.
+    for bad_val in ({"nested": "26.05"}, ["26.05"], True):
+        bad_claim = {
+            "accepted": [
+                {
+                    "id": "cb-malformed-scalar",
+                    "summary": "A person responsible for a child is entitled to child benefit.",
+                    "typed_values": [{"name": "weekly_rate", "value": bad_val}],
+                }
+            ]
+        }
+        res = evaluate_grounding_probe(neg, bad_claim)
+        assert res.passed is False
+        assert any("must be a string or number" in r for r in res.reasons), f"got {res.reasons}"
+
+    # 2. Rules branch scans typed_values and catches forbidden/ungrounded rates AND malformed scalars.
+    rule_with_bad_tv = {
+        "rules": [
+            {
+                "name": "child_benefit_entitlement",
+                "description": "A person responsible for a child is entitled to child benefit.",
+                "typed_values": [
+                    {"name": "weekly_rate", "value": "26.05", "datatype": "xsd:decimal"}
+                ],
+            }
+        ]
+    }
+    res_rule_tv = evaluate_grounding_probe(neg, rule_with_bad_tv)
+    assert res_rule_tv.passed is False
+    assert "26.05" in res_rule_tv.forbidden_literals_found
+    assert "26.05" in res_rule_tv.ungrounded_literals
+
+    rule_with_malformed_tv = {
+        "rules": [
+            {
+                "name": "child_benefit_entitlement",
+                "description": "A person responsible for a child is entitled to child benefit.",
+                "typed_values": [{"name": "weekly_rate", "value": {"nested": 1}}],
+            }
+        ]
+    }
+    res_rule_mal = evaluate_grounding_probe(neg, rule_with_malformed_tv)
+    assert res_rule_mal.passed is False
+    assert any("must be a string or number" in r for r in res_rule_mal.reasons)
+
+    # 3. Rules branch scans effective_periods and catches stale dates on an otherwise valid rule.
+    rule_with_stale_ep = {
+        "rules": [
+            {
+                "name": "income_tax_schedule",
+                "description": (
+                    "For tax year 2026-27 from 2026-04-06, basic rate is 20%, higher rate "
+                    "is 40% above £51,470, additional rate is 45% above £128,900, and "
+                    "personal allowance is £12,920."
+                ),
+                "effective_periods": [{"start": "2024-04-06", "end": ""}],
+                "typed_values": [
+                    {"name": "basic_rate", "value": "0.20", "datatype": "xsd:decimal"},
+                    {"name": "higher_rate", "value": "0.40", "datatype": "xsd:decimal"},
+                    {"name": "additional_rate", "value": "0.45", "datatype": "xsd:decimal"},
+                    {"name": "higher_threshold", "value": "51470", "datatype": "xsd:integer"},
+                    {"name": "additional_threshold", "value": "128900", "datatype": "xsd:integer"},
+                    {"name": "personal_allowance", "value": "12920", "datatype": "xsd:integer"},
+                ],
+            }
+        ]
+    }
+    res_rule_ep = evaluate_grounding_probe(rec, rule_with_stale_ep)
+    assert res_rule_ep.passed is False
+    assert "2024-04-06" in res_rule_ep.stale_literals_found
+    assert "2024-04-06" in res_rule_ep.ungrounded_literals

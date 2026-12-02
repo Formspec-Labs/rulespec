@@ -18,10 +18,10 @@ judges (``truncate_provision``), preventing undetectable mutations such as:
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -30,7 +30,7 @@ import random
 import re
 from typing import Any
 
-from .judge import DEFAULT_PROVISION_CHARS, truncate_provision
+from .judge import DEFAULT_PROVISION_CHARS, TRUNCATION_NOTE, truncate_provision
 
 MUTATOR_VERSION = "1.2.0"
 SUITE_SCHEMA_VERSION = "rulespec-verifier-suite/1"
@@ -102,14 +102,18 @@ _PERIOD_SWAPS: dict[str, tuple[str, ...]] = {
     "day": ("month", "week", "year"),
 }
 
-_DURATION_DESIGNATOR_TO_PERIOD: dict[str, str] = {
+_XSD_DURATION_DESIGNATOR_TO_PERIOD: dict[str, str] = {
     "Y": "year",
     "M": "month",
-    "W": "week",
     "D": "day",
 }
-_PERIOD_TO_DURATION_DESIGNATOR: dict[str, str] = {
-    period: designator for designator, period in _DURATION_DESIGNATOR_TO_PERIOD.items()
+_XSD_PERIOD_TO_DURATION_DESIGNATOR: dict[str, str] = {
+    period: designator for designator, period in _XSD_DURATION_DESIGNATOR_TO_PERIOD.items()
+}
+_XSD_DURATION_SWAPS: dict[str, tuple[str, ...]] = {
+    "year": ("month", "day"),
+    "month": ("year", "day"),
+    "day": ("month", "year"),
 }
 
 _IRREGULAR_PLURALS: dict[str, tuple[str, ...]] = {
@@ -177,7 +181,108 @@ _NUMBER_TOKEN_RE = re.compile(
     r"(?P<pct>%)?"
     r"(?![A-Za-z0-9_]|\.\d)"
 )
-_DURATION_SIMPLE_RE = re.compile(r"^P(\d+)([YMWD])$")
+_DURATION_SIMPLE_RE = re.compile(r"^P(\d+)([YMD])$")
+_XSD_DURATION_LEXICAL_RE = re.compile(
+    r"^-?P(?=\d|T)(?:\d+Y)?(?:\d+M)?(?:\d+D)?"
+    r"(?:T(?=\d)(?:\d+H)?(?:\d+M)?(?:\d+(?:\.\d+)?S)?)?$"
+)
+_CLAUSE_ABBREVS: frozenset[str] = frozenset(
+    {
+        "sec",
+        "no",
+        "art",
+        "ch",
+        "pt",
+        "par",
+        "subsec",
+        "et",
+        "al",
+        "st",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+    }
+)
+_TOPIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "and",
+        "not",
+        "true",
+        "false",
+        "none",
+        "null",
+        "has",
+        "have",
+        "the",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "when",
+        "into",
+        "are",
+        "was",
+        "were",
+        "rule",
+        "rules",
+        "claim",
+        "claims",
+        "item",
+        "date",
+        "period",
+        "value",
+        "amount",
+        "threshold",
+        "cap",
+        "limit",
+        "version",
+        "test",
+        "case",
+        "record",
+        "field",
+        "check",
+        "guard",
+        "meta",
+        "exp",
+        "sub",
+        "leap",
+        "bad",
+        "good",
+        "default",
+        "main",
+        "base",
+        "entry",
+        "must",
+        "may",
+        "shall",
+        "should",
+        "does",
+        "can",
+        "will",
+        "per",
+        "under",
+        "above",
+        "below",
+        "within",
+        "before",
+        "after",
+        "each",
+        "any",
+        "all",
+        "other",
+        "such",
+    }
+)
 
 _MONTH_NAMES: dict[int, tuple[str, ...]] = {
     1: ("january", "jan"),
@@ -690,6 +795,21 @@ def _choose_replacement_decimal(
     return None
 
 
+def _parse_iso_instant(raw: str) -> datetime | None:
+    """Parse ``YYYY-MM-DD`` or RFC-3339 timestamp to a UTC-comparable aware datetime."""
+    stripped = raw.strip()
+    m = _ISO_DATE_OR_TS_RE.fullmatch(stripped)
+    if not m:
+        return None
+    cal_date, suffix = m.group(1), m.group(2)
+    try:
+        if suffix:
+            return datetime.fromisoformat(stripped.replace("Z", "+00:00"))
+        return datetime.fromisoformat(f"{cal_date}T00:00:00+00:00")
+    except ValueError:
+        return None
+
+
 def _shift_iso_date_one_year(raw: str) -> str | None:
     """Shift ``YYYY-MM-DD`` or RFC-3339 timestamp forward by one year (Feb 29 -> Feb 28)."""
     m = _ISO_DATE_OR_TS_RE.fullmatch(raw.strip())
@@ -705,6 +825,214 @@ def _shift_iso_date_one_year(raw: str) -> str | None:
     except ValueError:
         shifted = date(parsed.year + 1, 2, 28)
     return shifted.isoformat() + suffix
+
+
+def _window_clauses(window: str) -> list[str]:
+    """Split a judge provision window into surviving clauses without crossing truncation."""
+    clauses: list[str] = []
+    for segment in window.split(TRUNCATION_NOTE):
+        for line in segment.splitlines():
+            start = 0
+            n = len(line)
+            i = 0
+            while i < n:
+                ch = line[i]
+                if ch == ";":
+                    part = line[start : i + 1].strip()
+                    if part:
+                        clauses.append(part)
+                    start = i + 1
+                elif ch in ".!?" and (i + 1 == n or line[i + 1].isspace()):
+                    should_split = True
+                    if ch == ".":
+                        # Avoid splitting abbreviations such as 'U.S.C.', 'p.m.', 'Sec.'
+                        j = i - 1
+                        while j >= start and line[j].isalpha():
+                            j -= 1
+                        prev_word = line[j + 1 : i]
+                        if len(prev_word) == 1 or prev_word.lower() in _CLAUSE_ABBREVS:
+                            should_split = False
+                    if should_split:
+                        part = line[start : i + 1].strip()
+                        if part:
+                            clauses.append(part)
+                        start = i + 1
+                i += 1
+            tail = line[start:].strip()
+            if tail:
+                clauses.append(tail)
+    return clauses
+
+
+def _record_topic_words(
+    rec: dict[str, Any],
+    *,
+    component_name: str | None = None,
+    exclude_fields: frozenset[str] = frozenset(),
+) -> frozenset[str]:
+    """Extract substantive topic anchor words identifying a record or component."""
+    sources: list[str] = []
+    if isinstance(component_name, str) and component_name.strip():
+        sources.append(component_name)
+    for key in ("name", "formula", "logic_text", "scope_text", "description", "summary"):
+        if key in exclude_fields:
+            continue
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            sources.append(val)
+    words: set[str] = set()
+    for text in sources:
+        for token in re.findall(r"[a-z]{3,}", text.lower()):
+            if token not in _TOPIC_STOPWORDS:
+                words.add(token)
+    return frozenset(words)
+
+
+def _qualify_span(
+    span: str,
+    *,
+    is_explicit: bool,
+    window: str,
+    rec: dict[str, Any],
+    predicate: Callable[[str], bool],
+    component_name: str | None = None,
+    require_topic_anchor: bool = True,
+    exclude_fields: frozenset[str] = frozenset(),
+) -> str | None:
+    """Return the surviving source-support span qualifying an edit, or ``None``.
+
+    When an explicit source quote survived truncation intact inside ``window``,
+    evaluates ``predicate(span)`` directly on that span. For unquoted records,
+    requires a single surviving clause (never crossing ``TRUNCATION_NOTE``) that
+    satisfies ``predicate`` and — when topic anchor words exist — co-occurs with
+    at least one substantive topic word from the record or component; refuses
+    unquoted opaque-ID records whenever ``window`` was truncated.
+    """
+    if not span:
+        return None
+    if is_explicit:
+        if span not in window or TRUNCATION_NOTE in span:
+            return None
+        return span if predicate(span) else None
+
+    topic_words = (
+        _record_topic_words(
+            rec,
+            component_name=component_name,
+            exclude_fields=exclude_fields,
+        )
+        if require_topic_anchor
+        else frozenset()
+    )
+    if require_topic_anchor and not topic_words and TRUNCATION_NOTE in window:
+        return None
+
+    for clause in _window_clauses(span):
+        if not predicate(clause):
+            continue
+        if topic_words and not any(
+            window_mentions_word(clause, (word,)) for word in topic_words
+        ):
+            continue
+        return clause
+    return None
+
+
+def _validate_artifact_structure(doc: dict[str, Any], label: str) -> list[str]:
+    """Enforce source-independent structural validity on control and defective views.
+
+    Rejects defects a judge could detect without reading the provision, such as
+    non-W3C ``xsd:duration`` lexical forms (e.g. ``P30W``), redundant ``unit``
+    fields on ``xsd:duration``, inverted effective periods (``end < start``),
+    invalid calendar dates, and duplicate version dates.
+    """
+    extracted = _artifact_records(doc)
+    if extracted is None:
+        return []
+    collection, records = extracted
+    errors: list[str] = []
+    for idx, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            continue
+        eff_periods = rec.get("effective_periods")
+        if isinstance(eff_periods, list):
+            for p_idx, ep in enumerate(eff_periods):
+                if not isinstance(ep, dict):
+                    continue
+                raw_start = ep.get("start")
+                raw_end = ep.get("end")
+                start_dt: datetime | None = None
+                end_dt: datetime | None = None
+                if raw_start is not None and raw_start != "":
+                    if not isinstance(raw_start, str):
+                        errors.append(
+                            f"{label} {collection}[{idx}].effective_periods[{p_idx}].start must be a string"
+                        )
+                    else:
+                        start_dt = _parse_iso_instant(raw_start)
+                        if start_dt is None:
+                            errors.append(
+                                f"{label} {collection}[{idx}].effective_periods[{p_idx}].start {raw_start!r} is not a valid ISO date or RFC-3339 timestamp"
+                            )
+                if raw_end is not None and raw_end != "":
+                    if not isinstance(raw_end, str):
+                        errors.append(
+                            f"{label} {collection}[{idx}].effective_periods[{p_idx}].end must be a string"
+                        )
+                    else:
+                        end_dt = _parse_iso_instant(raw_end)
+                        if end_dt is None:
+                            errors.append(
+                                f"{label} {collection}[{idx}].effective_periods[{p_idx}].end {raw_end!r} is not a valid ISO date or RFC-3339 timestamp"
+                            )
+                if start_dt is not None and end_dt is not None and end_dt < start_dt:
+                    errors.append(
+                        f"{label} {collection}[{idx}].effective_periods[{p_idx}] ends before it starts ({raw_end!r} < {raw_start!r})"
+                    )
+        typed_values = rec.get("typed_values")
+        if isinstance(typed_values, list):
+            for t_idx, tv in enumerate(typed_values):
+                if not isinstance(tv, dict):
+                    continue
+                if tv.get("datatype") == "xsd:duration":
+                    if "unit" in tv:
+                        errors.append(
+                            f"{label} {collection}[{idx}].typed_values[{t_idx}] retains redundant 'unit' field on xsd:duration"
+                        )
+                    val = tv.get("value")
+                    if not isinstance(val, str) or not _XSD_DURATION_LEXICAL_RE.fullmatch(
+                        val.strip()
+                    ):
+                        errors.append(
+                            f"{label} {collection}[{idx}].typed_values[{t_idx}].value {val!r} is not a valid W3C xsd:duration lexical form"
+                        )
+        versions = rec.get("versions")
+        if isinstance(versions, list) and len(versions) > 1:
+            seen_dates: set[datetime] = set()
+            prev_dt: datetime | None = None
+            for v_idx, ver in enumerate(versions):
+                if not isinstance(ver, dict):
+                    continue
+                raw_eff = ver.get("effective_from")
+                if not isinstance(raw_eff, str) or not raw_eff.strip():
+                    continue
+                eff_dt = _parse_iso_instant(raw_eff)
+                if eff_dt is None:
+                    errors.append(
+                        f"{label} {collection}[{idx}].versions[{v_idx}].effective_from {raw_eff!r} is not a valid ISO date or RFC-3339 timestamp"
+                    )
+                    continue
+                if eff_dt in seen_dates:
+                    errors.append(
+                        f"{label} {collection}[{idx}].versions contains duplicate effective_from {raw_eff!r}"
+                    )
+                seen_dates.add(eff_dt)
+                if prev_dt is not None and eff_dt < prev_dt:
+                    errors.append(
+                        f"{label} {collection}[{idx}].versions[{v_idx}].effective_from {raw_eff!r} is out of chronological order"
+                    )
+                prev_dt = eff_dt
+    return errors
 
 
 def _format_period_like(template: str, target_period: str) -> str:
@@ -755,6 +1083,7 @@ class Mutation:
     control_sha256: str
     defective_sha256: str
     provision_sha256: str
+    support_span: str = ""
 
 
 @dataclass(frozen=True)
@@ -762,6 +1091,7 @@ class _CandidateEdit:
     locator: Locator
     path: tuple[str | int, ...]
     new_value: Any
+    support_span: str
 
 
 def _format_diff_path(path: tuple[str | int, ...]) -> str:
@@ -937,9 +1267,16 @@ class _RecordSupport:
 
     claim_window: str
     field_windows: dict[str, str]
+    explicit_claim: bool = False
+    explicit_fields: frozenset[str] = frozenset()
 
     def for_component(self, key: str) -> str:
         return self.field_windows.get(key, self.claim_window)
+
+    def component_span(self, key: str) -> tuple[str, bool]:
+        if key in self.explicit_fields:
+            return self.field_windows.get(key, ""), True
+        return self.claim_window, self.explicit_claim
 
 
 def _is_qualified_control_artifact(artifact: dict[str, Any]) -> bool:
@@ -977,15 +1314,22 @@ def _extract_record_supports(
 
     supports: list[_RecordSupport] = []
     for rec in raw_records:
-        main_quote = rec.get("quote")
+        main_quote = rec.get("quote") or rec.get("source_quote")
         if isinstance(main_quote, str) and main_quote.strip():
-            # Require the claim's own source quote to survive truncation intact
+            # Require the claim/rule's own source quote to survive truncation intact
             # inside the judge window; an unrelated clause elsewhere never qualifies it.
-            claim_window = main_quote if main_quote in window else ""
+            explicit_claim = True
+            claim_window = (
+                main_quote
+                if (main_quote in window and TRUNCATION_NOTE not in main_quote)
+                else ""
+            )
         else:
+            explicit_claim = False
             claim_window = window
 
         field_windows: dict[str, str] = {}
+        explicit_fields: set[str] = set()
         if claim_window:
             for field, quote_key in (
                 ("actor", "actor_quote"),
@@ -994,35 +1338,68 @@ def _extract_record_supports(
             ):
                 q = rec.get(quote_key)
                 if isinstance(q, str) and q.strip():
-                    field_windows[field] = q if q in claim_window else ""
+                    explicit_fields.add(field)
+                    field_windows[field] = (
+                        q if (q in claim_window and TRUNCATION_NOTE not in q) else ""
+                    )
             if isinstance(rec.get("evidence"), list):
                 for ev in rec["evidence"]:
                     if (
                         isinstance(ev, dict)
-                        and ev.get("field") == "logic_text"
+                        and isinstance(ev.get("field"), str)
+                        and ev["field"].strip()
                         and isinstance(ev.get("quote"), str)
                         and ev["quote"].strip()
                     ):
+                        ev_field = ev["field"].strip()
                         q = ev["quote"]
-                        field_windows["logic_text"] = q if q in claim_window else ""
+                        explicit_fields.add(ev_field)
+                        field_windows[ev_field] = (
+                            q if (q in claim_window and TRUNCATION_NOTE not in q) else ""
+                        )
             if isinstance(rec.get("typed_values"), list):
                 for t_idx, tv in enumerate(rec["typed_values"]):
                     if isinstance(tv, dict):
-                        q = tv.get("quote")
+                        q = tv.get("quote") or tv.get("source_quote")
                         if isinstance(q, str) and q.strip():
-                            field_windows[f"typed_values[{t_idx}]"] = (
-                                q if q in claim_window else ""
+                            key = f"typed_values[{t_idx}]"
+                            explicit_fields.add(key)
+                            field_windows[key] = (
+                                q
+                                if (q in claim_window and TRUNCATION_NOTE not in q)
+                                else ""
                             )
             if isinstance(rec.get("effective_periods"), list):
                 for p_idx, ep in enumerate(rec["effective_periods"]):
                     if isinstance(ep, dict):
-                        q = ep.get("quote")
+                        q = ep.get("quote") or ep.get("source_quote")
                         if isinstance(q, str) and q.strip():
-                            field_windows[f"effective_periods[{p_idx}]"] = (
-                                q if q in claim_window else ""
+                            key = f"effective_periods[{p_idx}]"
+                            explicit_fields.add(key)
+                            field_windows[key] = (
+                                q
+                                if (q in claim_window and TRUNCATION_NOTE not in q)
+                                else ""
+                            )
+            if isinstance(rec.get("versions"), list):
+                for v_idx, ver in enumerate(rec["versions"]):
+                    if isinstance(ver, dict):
+                        q = ver.get("quote") or ver.get("source_quote")
+                        if isinstance(q, str) and q.strip():
+                            key = f"versions[{v_idx}]"
+                            explicit_fields.add(key)
+                            field_windows[key] = (
+                                q
+                                if (q in claim_window and TRUNCATION_NOTE not in q)
+                                else ""
                             )
         supports.append(
-            _RecordSupport(claim_window=claim_window, field_windows=field_windows)
+            _RecordSupport(
+                claim_window=claim_window,
+                field_windows=field_windows,
+                explicit_claim=explicit_claim,
+                explicit_fields=frozenset(explicit_fields),
+            )
         )
     return supports
 
@@ -1120,7 +1497,7 @@ def _collect_conjunct_candidates(
             raw = rec.get(field)
             if not isinstance(raw, str) or not raw.strip():
                 continue
-            comp_window = support.for_component(field)
+            comp_window, is_explicit = support.component_span(field)
             if not comp_window:
                 continue
             conjuncts = _scan_expression_conjuncts(raw)
@@ -1128,7 +1505,16 @@ def _collect_conjunct_candidates(
                 continue
             for drop_idx, (c_start, c_end) in enumerate(conjuncts):
                 dropped_fragment = raw[c_start:c_end]
-                if not _window_supports_conjunct(comp_window, dropped_fragment):
+                has_own_words = bool(_conjunct_substantive_words(dropped_fragment))
+                winning_span = _qualify_span(
+                    comp_window,
+                    is_explicit=is_explicit,
+                    window=window,
+                    rec=rec,
+                    predicate=lambda s, frag=dropped_fragment: _window_supports_conjunct(s, frag),
+                    require_topic_anchor=not has_own_words,
+                )
+                if not winning_span:
                     continue
                 if _sibling_echoes_conjunct(rec, (field,), dropped_fragment):
                     continue
@@ -1149,6 +1535,7 @@ def _collect_conjunct_candidates(
                         ),
                         path=(collection, idx, field),
                         new_value=mutated,
+                        support_span=winning_span,
                     )
                 )
     return candidates
@@ -1168,9 +1555,16 @@ def _collect_modality_candidates(
         if not isinstance(modality, str) or modality not in _MODALITY_FLIPS:
             continue
         support = supports[idx] if idx < len(supports) else _RecordSupport(window, {})
-        comp_window = support.for_component("modality")
+        comp_window, is_explicit = support.component_span("modality")
         cues = _MODALITY_CUES.get(modality, ())
-        if not comp_window or not window_mentions_word(comp_window, cues):
+        winning_span = _qualify_span(
+            comp_window,
+            is_explicit=is_explicit,
+            window=window,
+            rec=rec,
+            predicate=lambda s, c=cues: window_mentions_word(s, c),
+        )
+        if not winning_span:
             continue
         target_id = _record_identity(rec, idx)
         for replacement in _MODALITY_FLIPS[modality]:
@@ -1188,6 +1582,7 @@ def _collect_modality_candidates(
                     ),
                     path=(collection, idx, "modality"),
                     new_value=replacement,
+                    support_span=winning_span,
                 )
             )
     return candidates
@@ -1209,9 +1604,16 @@ def _collect_actor_entity_candidates(
             original = rec.get(field)
             if not isinstance(original, str) or not original.strip():
                 continue
-            comp_window = support.for_component(field)
+            comp_window, is_explicit = support.component_span(field)
             orig_forms = _actor_surface_forms(original)
-            if not comp_window or not window_mentions_word(comp_window, orig_forms):
+            winning_span = _qualify_span(
+                comp_window,
+                is_explicit=is_explicit,
+                window=window,
+                rec=rec,
+                predicate=lambda s, forms=orig_forms: window_mentions_word(s, forms),
+            )
+            if not winning_span:
                 continue
             for replacement in _ENTITY_SWAP_POOL:
                 repl_forms = _actor_surface_forms(replacement)
@@ -1238,6 +1640,7 @@ def _collect_actor_entity_candidates(
                         ),
                         path=(collection, idx, field),
                         new_value=formatted_repl,
+                        support_span=winning_span,
                     )
                 )
     return candidates
@@ -1256,13 +1659,13 @@ def _collect_date_or_period_candidates(
         support = supports[idx] if idx < len(supports) else _RecordSupport(window, {})
         target_id = _record_identity(rec, idx)
 
-        # 1. Effective periods on rulespec-extrapolator accepted claims.
+        # 1. Effective periods on rulespec-extrapolator accepted claims or rules.
         eff_periods = rec.get("effective_periods")
         if isinstance(eff_periods, list):
             for p_idx, period_obj in enumerate(eff_periods):
                 if not isinstance(period_obj, dict):
                     continue
-                comp_window = support.for_component(f"effective_periods[{p_idx}]")
+                comp_window, is_explicit = support.component_span(f"effective_periods[{p_idx}]")
                 if not comp_window:
                     continue
                 for key in ("start", "end"):
@@ -1272,11 +1675,31 @@ def _collect_date_or_period_candidates(
                     shifted = _shift_iso_date_one_year(raw_date)
                     if shifted is None:
                         continue
+                    # Never invert a bounded effective period (start > end).
+                    cand_start = shifted if key == "start" else period_obj.get("start")
+                    cand_end = shifted if key == "end" else period_obj.get("end")
+                    if (
+                        isinstance(cand_start, str)
+                        and cand_start.strip()
+                        and isinstance(cand_end, str)
+                        and cand_end.strip()
+                    ):
+                        start_dt = _parse_iso_instant(cand_start)
+                        end_dt = _parse_iso_instant(cand_end)
+                        if start_dt is None or end_dt is None or end_dt < start_dt:
+                            continue
                     cal_date = raw_date[:10]
                     new_year = int(shifted[:4])
-                    if not _window_supports_iso_date(comp_window, raw_date) or _window_has_year(
-                        window, new_year
-                    ):
+                    if _window_has_year(window, new_year):
+                        continue
+                    winning_span = _qualify_span(
+                        comp_window,
+                        is_explicit=is_explicit,
+                        window=window,
+                        rec=rec,
+                        predicate=lambda s, rd=raw_date: _window_supports_iso_date(s, rd),
+                    )
+                    if not winning_span:
                         continue
                     if cal_date in _sibling_iso_dates(rec, ("effective_periods", p_idx, key)):
                         continue
@@ -1294,6 +1717,7 @@ def _collect_date_or_period_candidates(
                             ),
                             path=(collection, idx, "effective_periods", p_idx, key),
                             new_value=shifted,
+                            support_span=winning_span,
                         )
                     )
 
@@ -1303,17 +1727,53 @@ def _collect_date_or_period_candidates(
             for v_idx, version in enumerate(versions):
                 if not isinstance(version, dict):
                     continue
+                comp_window, is_explicit = support.component_span(f"versions[{v_idx}]")
+                if not comp_window:
+                    continue
                 raw_date = version.get("effective_from")
                 if not isinstance(raw_date, str) or not raw_date:
                     continue
                 shifted = _shift_iso_date_one_year(raw_date)
                 if shifted is None:
                     continue
+                # Preserve unique, non-decreasing version order across multi-version rules.
+                if len(versions) > 1:
+                    shifted_dt = _parse_iso_instant(shifted)
+                    if shifted_dt is None:
+                        continue
+                    order_broken = False
+                    for other_idx, other_ver in enumerate(versions):
+                        if other_idx == v_idx or not isinstance(other_ver, dict):
+                            continue
+                        other_raw = other_ver.get("effective_from")
+                        if not isinstance(other_raw, str) or not other_raw.strip():
+                            continue
+                        other_dt = _parse_iso_instant(other_raw)
+                        if other_dt is None:
+                            continue
+                        if other_dt == shifted_dt:
+                            order_broken = True
+                            break
+                        if other_idx < v_idx and shifted_dt < other_dt:
+                            order_broken = True
+                            break
+                        if other_idx > v_idx and shifted_dt > other_dt:
+                            order_broken = True
+                            break
+                    if order_broken:
+                        continue
                 cal_date = raw_date[:10]
                 new_year = int(shifted[:4])
-                if not _window_supports_iso_date(
-                    support.claim_window, raw_date
-                ) or _window_has_year(window, new_year):
+                if _window_has_year(window, new_year):
+                    continue
+                winning_span = _qualify_span(
+                    comp_window,
+                    is_explicit=is_explicit,
+                    window=window,
+                    rec=rec,
+                    predicate=lambda s, rd=raw_date: _window_supports_iso_date(s, rd),
+                )
+                if not winning_span:
                     continue
                 if cal_date in _sibling_iso_dates(rec, ("versions", v_idx, "effective_from")):
                     continue
@@ -1331,36 +1791,47 @@ def _collect_date_or_period_candidates(
                         ),
                         path=(collection, idx, "versions", v_idx, "effective_from"),
                         new_value=shifted,
+                        support_span=winning_span,
                     )
                 )
 
         # 3. RuleSpec rules[i].period.
         raw_period = rec.get("period")
-        if isinstance(raw_period, str) and raw_period.strip() and support.claim_window:
+        if isinstance(raw_period, str) and raw_period.strip():
             canonical_period = _match_canonical_period(raw_period)
-            if canonical_period is not None and window_mentions_word(
-                support.claim_window, _PERIOD_FORMS[canonical_period]
-            ):
-                for swap_period in _PERIOD_SWAPS[canonical_period]:
-                    if window_mentions_word(window, _PERIOD_FORMS[swap_period]):
-                        continue
-                    mutated_period = _format_period_like(raw_period, swap_period)
-                    candidates.append(
-                        _CandidateEdit(
-                            locator=Locator(
-                                collection=collection,
-                                index=idx,
-                                target_id=target_id,
-                                field_path=f"{collection}[{idx}].period",
-                                kind="date_or_period_shifted",
-                                original=raw_period,
-                                mutated=mutated_period,
-                                is_generic_field=True,
-                            ),
-                            path=(collection, idx, "period"),
-                            new_value=mutated_period,
+            comp_window, is_explicit = support.component_span("period")
+            if canonical_period is not None:
+                winning_span = _qualify_span(
+                    comp_window,
+                    is_explicit=is_explicit,
+                    window=window,
+                    rec=rec,
+                    predicate=lambda s, p=canonical_period: window_mentions_word(
+                        s, _PERIOD_FORMS[p]
+                    ),
+                )
+                if winning_span:
+                    for swap_period in _PERIOD_SWAPS[canonical_period]:
+                        if window_mentions_word(window, _PERIOD_FORMS[swap_period]):
+                            continue
+                        mutated_period = _format_period_like(raw_period, swap_period)
+                        candidates.append(
+                            _CandidateEdit(
+                                locator=Locator(
+                                    collection=collection,
+                                    index=idx,
+                                    target_id=target_id,
+                                    field_path=f"{collection}[{idx}].period",
+                                    kind="date_or_period_shifted",
+                                    original=raw_period,
+                                    mutated=mutated_period,
+                                    is_generic_field=True,
+                                ),
+                                path=(collection, idx, "period"),
+                                new_value=mutated_period,
+                                support_span=winning_span,
+                            )
                         )
-                    )
 
         # 4. Extrapolator typed_values[*].unit or xsd:duration value.
         typed_values = rec.get("typed_values")
@@ -1368,9 +1839,10 @@ def _collect_date_or_period_candidates(
             for t_idx, tv in enumerate(typed_values):
                 if not isinstance(tv, dict):
                     continue
-                comp_window = support.for_component(f"typed_values[{t_idx}]")
+                comp_window, is_explicit = support.component_span(f"typed_values[{t_idx}]")
                 if not comp_window:
                     continue
+                tv_name = tv.get("name") if isinstance(tv.get("name"), str) else None
                 unit = tv.get("unit")
                 if (
                     tv.get("datatype") != "xsd:duration"
@@ -1378,29 +1850,39 @@ def _collect_date_or_period_candidates(
                     and unit.strip()
                 ):
                     canonical_period = _match_canonical_period(unit)
-                    if canonical_period is not None and window_mentions_word(
-                        comp_window, _PERIOD_FORMS[canonical_period]
-                    ):
-                        for swap_period in _PERIOD_SWAPS[canonical_period]:
-                            if window_mentions_word(window, _PERIOD_FORMS[swap_period]):
-                                continue
-                            mutated_unit = _format_period_like(unit, swap_period)
-                            candidates.append(
-                                _CandidateEdit(
-                                    locator=Locator(
-                                        collection=collection,
-                                        index=idx,
-                                        target_id=target_id,
-                                        field_path=f"{collection}[{idx}].typed_values[{t_idx}].unit",
-                                        kind="date_or_period_shifted",
-                                        original=unit,
-                                        mutated=mutated_unit,
-                                        is_generic_field=False,
-                                    ),
-                                    path=(collection, idx, "typed_values", t_idx, "unit"),
-                                    new_value=mutated_unit,
+                    if canonical_period is not None:
+                        winning_span = _qualify_span(
+                            comp_window,
+                            is_explicit=is_explicit,
+                            window=window,
+                            rec=rec,
+                            component_name=tv_name,
+                            predicate=lambda s, p=canonical_period: window_mentions_word(
+                                s, _PERIOD_FORMS[p]
+                            ),
+                        )
+                        if winning_span:
+                            for swap_period in _PERIOD_SWAPS[canonical_period]:
+                                if window_mentions_word(window, _PERIOD_FORMS[swap_period]):
+                                    continue
+                                mutated_unit = _format_period_like(unit, swap_period)
+                                candidates.append(
+                                    _CandidateEdit(
+                                        locator=Locator(
+                                            collection=collection,
+                                            index=idx,
+                                            target_id=target_id,
+                                            field_path=f"{collection}[{idx}].typed_values[{t_idx}].unit",
+                                            kind="date_or_period_shifted",
+                                            original=unit,
+                                            mutated=mutated_unit,
+                                            is_generic_field=False,
+                                        ),
+                                        path=(collection, idx, "typed_values", t_idx, "unit"),
+                                        new_value=mutated_unit,
+                                        support_span=winning_span,
+                                    )
                                 )
-                            )
                 if (
                     tv.get("datatype") == "xsd:duration"
                     and "unit" not in tv
@@ -1409,18 +1891,26 @@ def _collect_date_or_period_candidates(
                     dur_match = _DURATION_SIMPLE_RE.fullmatch(tv["value"].strip())
                     if dur_match:
                         count_str, designator = dur_match.groups()
-                        canonical_period = _DURATION_DESIGNATOR_TO_PERIOD[designator]
-                        if window_mentions_word(
-                            comp_window, _PERIOD_FORMS[canonical_period]
-                        ):
-                            for swap_period in _PERIOD_SWAPS[canonical_period]:
+                        canonical_period = _XSD_DURATION_DESIGNATOR_TO_PERIOD[designator]
+                        winning_span = _qualify_span(
+                            comp_window,
+                            is_explicit=is_explicit,
+                            window=window,
+                            rec=rec,
+                            component_name=tv_name,
+                            predicate=lambda s, p=canonical_period: window_mentions_word(
+                                s, _PERIOD_FORMS[p]
+                            ),
+                        )
+                        if winning_span:
+                            for swap_period in _XSD_DURATION_SWAPS[canonical_period]:
                                 if window_mentions_word(
                                     window, _PERIOD_FORMS[swap_period]
                                 ):
                                     continue
                                 new_dur = (
                                     f"P{count_str}"
-                                    f"{_PERIOD_TO_DURATION_DESIGNATOR[swap_period]}"
+                                    f"{_XSD_PERIOD_TO_DURATION_DESIGNATOR[swap_period]}"
                                 )
                                 candidates.append(
                                     _CandidateEdit(
@@ -1436,6 +1926,7 @@ def _collect_date_or_period_candidates(
                                         ),
                                         path=(collection, idx, "typed_values", t_idx, "value"),
                                         new_value=new_dur,
+                                        support_span=winning_span,
                                     )
                                 )
     return candidates
@@ -1464,10 +1955,10 @@ def _collect_amount_candidates(
             for t_idx, tv in enumerate(typed_values):
                 if not isinstance(tv, dict):
                     continue
-                comp_window = support.for_component(f"typed_values[{t_idx}]")
+                comp_window, is_explicit = support.component_span(f"typed_values[{t_idx}]")
                 if not comp_window:
                     continue
-                comp_nums = provision_numbers(comp_window)
+                tv_name = tv.get("name") if isinstance(tv.get("name"), str) else None
                 datatype = tv.get("datatype")
                 raw_val = tv.get("value")
                 if datatype not in _NUMERIC_DATATYPES:
@@ -1485,7 +1976,15 @@ def _collect_amount_candidates(
                     has_dot = "." in stripped
                     if _is_year_like(dec, has_decimal_point=has_dot):
                         continue
-                    if dec not in comp_nums:
+                    winning_span = _qualify_span(
+                        comp_window,
+                        is_explicit=is_explicit,
+                        window=window,
+                        rec=rec,
+                        component_name=tv_name,
+                        predicate=lambda s, d=dec: d in provision_numbers(s),
+                    )
+                    if not winning_span:
                         continue
                     if dec in _sibling_numbers(rec, ("typed_values", t_idx, "value")):
                         continue
@@ -1512,12 +2011,12 @@ def _collect_amount_candidates(
                             ),
                             path=(collection, idx, "typed_values", t_idx, "value"),
                             new_value=formatted,
+                            support_span=winning_span,
                         )
                     )
 
         # 2. Numeric scalar leaf on RuleSpec rules[i].value.
         raw_leaf = rec.get("value")
-        claim_nums = provision_numbers(support.claim_window) if support.claim_window else frozenset()
         if not isinstance(raw_leaf, bool) and isinstance(raw_leaf, (int, float)):
             if isinstance(raw_leaf, float) and (
                 not math.isfinite(raw_leaf) or "e" in str(raw_leaf).lower()
@@ -1526,52 +2025,59 @@ def _collect_amount_candidates(
             else:
                 dec = Decimal(str(raw_leaf))
                 has_dot = isinstance(raw_leaf, float)
-                if (
-                    not _is_year_like(dec, has_decimal_point=has_dot)
-                    and dec in claim_nums
-                    and dec not in _sibling_numbers(rec, ("value",))
+                comp_window, is_explicit = support.component_span("value")
+                if not _is_year_like(dec, has_decimal_point=has_dot) and dec not in _sibling_numbers(
+                    rec, ("value",)
                 ):
-                    chosen = _choose_replacement_decimal(
-                        dec, window_nums, has_decimal_point=has_dot
+                    winning_span = _qualify_span(
+                        comp_window,
+                        is_explicit=is_explicit,
+                        window=window,
+                        rec=rec,
+                        predicate=lambda s, d=dec: d in provision_numbers(s),
                     )
-                    if chosen is not None:
-                        new_dec, _ = chosen
-                        new_val: int | float = (
-                            float(new_dec) if isinstance(raw_leaf, float) else int(new_dec)
+                    if winning_span:
+                        chosen = _choose_replacement_decimal(
+                            dec, window_nums, has_decimal_point=has_dot
                         )
-                        if isinstance(new_val, float) and (
-                            not math.isfinite(new_val)
-                            or "e" in str(new_val).lower()
-                            or Decimal(str(new_val)) == dec
-                            or Decimal(str(new_val)) in window_nums
-                        ):
-                            continue
-                        candidates.append(
-                            _CandidateEdit(
-                                locator=Locator(
-                                    collection=collection,
-                                    index=idx,
-                                    target_id=target_id,
-                                    field_path=f"{collection}[{idx}].value",
-                                    kind="amount_threshold_edited",
-                                    original=raw_leaf,
-                                    mutated=new_val,
-                                    is_generic_field=False,
-                                ),
-                                path=(collection, idx, "value"),
-                                new_value=new_val,
+                        if chosen is not None:
+                            new_dec, _ = chosen
+                            new_val: int | float = (
+                                float(new_dec) if isinstance(raw_leaf, float) else int(new_dec)
                             )
-                        )
+                            if isinstance(new_val, float) and (
+                                not math.isfinite(new_val)
+                                or "e" in str(new_val).lower()
+                                or Decimal(str(new_val)) == dec
+                                or Decimal(str(new_val)) in window_nums
+                            ):
+                                continue
+                            candidates.append(
+                                _CandidateEdit(
+                                    locator=Locator(
+                                        collection=collection,
+                                        index=idx,
+                                        target_id=target_id,
+                                        field_path=f"{collection}[{idx}].value",
+                                        kind="amount_threshold_edited",
+                                        original=raw_leaf,
+                                        mutated=new_val,
+                                        is_generic_field=False,
+                                    ),
+                                    path=(collection, idx, "value"),
+                                    new_value=new_val,
+                                    support_span=winning_span,
+                                )
+                            )
 
         # 3. Numeric literals inside formula / logic_text strings.
         for field in ("formula", "logic_text"):
             raw_expr = rec.get(field)
             if not isinstance(raw_expr, str) or not raw_expr.strip():
                 continue
-            comp_window = support.for_component(field)
+            comp_window, is_explicit = support.component_span(field)
             if not comp_window:
                 continue
-            comp_nums = provision_numbers(comp_window)
             tokens = _scan_expression_numbers(raw_expr)
             if not tokens:
                 continue
@@ -1584,7 +2090,16 @@ def _collect_amount_candidates(
                 has_dot = "." in raw_num
                 if not dec.is_finite() or _is_year_like(dec, has_decimal_point=has_dot):
                     continue
-                if dec not in comp_nums or dec in sibling_nums:
+                if dec in sibling_nums:
+                    continue
+                winning_span = _qualify_span(
+                    comp_window,
+                    is_explicit=is_explicit,
+                    window=window,
+                    rec=rec,
+                    predicate=lambda s, d=dec: d in provision_numbers(s),
+                )
+                if not winning_span:
                     continue
                 chosen = _choose_replacement_decimal(
                     dec,
@@ -1612,6 +2127,7 @@ def _collect_amount_candidates(
                         ),
                         path=(collection, idx, field),
                         new_value=mutated_expr,
+                        support_span=winning_span,
                     )
                 )
     return candidates
@@ -1648,6 +2164,8 @@ def mutate_artifact(
     window = truncate_provision(provision_text, provision_chars)
     supports = _extract_record_supports(artifact, window)
     projected = project_judge_artifact(artifact)
+    if _validate_artifact_structure(projected, "control"):
+        return None
     extracted = _artifact_records(projected)
     if extracted is None:
         return None
@@ -1677,10 +2195,12 @@ def mutate_artifact(
         defective = deepcopy(projected)
         _apply_path(defective, candidate.path, candidate.new_value)
 
-        # Strict post-condition: exactly one leaf changed. Catches aliased
-        # Python references where a single assignment mutates multiple paths.
+        # Strict post-condition: exactly one leaf changed and no source-free
+        # structural defect introduced (e.g. inverted period or invalid duration).
         diffs = leaf_differences(control, defective)
         if len(diffs) != 1:
+            continue
+        if _validate_artifact_structure(defective, "defective"):
             continue
 
         control_json = canonical_json_text(control)
@@ -1699,6 +2219,7 @@ def mutate_artifact(
             control_sha256=text_sha256(control_json),
             defective_sha256=text_sha256(defective_json),
             provision_sha256=text_sha256(window),
+            support_span=candidate.support_span,
         )
     return None
 
@@ -1710,15 +2231,34 @@ def audit_mutation_pair(
     provision_window: str,
     kind: str,
     locator: dict[str, Any] | Locator,
+    support_span: str | None = None,
 ) -> list[str]:
-    """Re-verify a paired mutation against single-leaf and detectability guards."""
+    """Re-verify a paired mutation against single-leaf, structural, and span guards."""
     errors: list[str] = []
     if kind not in DEFECT_KINDS:
         return [f"unknown defect kind: {kind!r}"]
+    errors.extend(_validate_artifact_structure(control, "control"))
+    errors.extend(_validate_artifact_structure(defective, "defective"))
     diffs = leaf_differences(control, defective)
     if len(diffs) != 1:
         errors.append(f"expected exactly 1 leaf difference, found {len(diffs)}")
         return errors
+
+    explicit_support = support_span is not None
+    evidence_span = provision_window
+    if support_span is not None:
+        if (
+            not isinstance(support_span, str)
+            or not support_span.strip()
+            or support_span not in provision_window
+            or TRUNCATION_NOTE in support_span
+        ):
+            errors.append(
+                "support_span is empty, contains truncation marker, or does not survive intact in provision_window"
+            )
+            evidence_span = ""
+        else:
+            evidence_span = support_span
 
     diff_path, orig_leaf, mut_leaf = diffs[0]
     loc = asdict(locator) if isinstance(locator, Locator) else locator
@@ -1740,6 +2280,7 @@ def audit_mutation_pair(
     # Derive and verify collection, index, and target_id from the audited diff.
     edited_record: dict[str, Any] | None = None
     record_subpath: tuple[str | int, ...] = ()
+    edited_component_name: str | None = None
     if (
         len(diff_path) >= 3
         and isinstance(diff_path[0], str)
@@ -1770,12 +2311,25 @@ def audit_mutation_pair(
                 errors.append(
                     f"locator target_id {loc.get('target_id')!r} != derived target_id {expected_target!r}"
                 )
+            if (
+                len(record_subpath) >= 2
+                and record_subpath[0] == "typed_values"
+                and isinstance(record_subpath[1], int)
+                and isinstance(edited_record.get("typed_values"), list)
+                and 0 <= record_subpath[1] < len(edited_record["typed_values"])
+                and isinstance(edited_record["typed_values"][record_subpath[1]], dict)
+            ):
+                raw_tv_name = edited_record["typed_values"][record_subpath[1]].get("name")
+                if isinstance(raw_tv_name, str) and raw_tv_name.strip():
+                    edited_component_name = raw_tv_name
         else:
             errors.append(
                 f"control missing record at {expected_collection}[{expected_index}]"
             )
     else:
         errors.append(f"diff path {actual_path!r} does not address a collection record field")
+
+    audit_rec = edited_record if edited_record is not None else {}
 
     if kind == "conjunct_dropped":
         if not isinstance(orig_leaf, str) or not isinstance(mut_leaf, str):
@@ -1791,7 +2345,15 @@ def audit_mutation_pair(
                         dropped = orig_leaf[c_start:c_end]
                         if original != dropped or mutated != mut_leaf:
                             errors.append("conjunct locator does not match dropped conjunct")
-                        if not _window_supports_conjunct(provision_window, dropped):
+                        has_own_words = bool(_conjunct_substantive_words(dropped))
+                        if not _qualify_span(
+                            evidence_span,
+                            is_explicit=explicit_support,
+                            window=provision_window,
+                            rec=audit_rec,
+                            predicate=lambda s, frag=dropped: _window_supports_conjunct(s, frag),
+                            require_topic_anchor=not has_own_words,
+                        ):
                             errors.append(f"provision window lacks evidence for dropped conjunct {dropped!r}")
                         if edited_record is not None and _sibling_echoes_conjunct(
                             edited_record, record_subpath, dropped
@@ -1808,7 +2370,13 @@ def audit_mutation_pair(
             errors.append(f"unsupported original modality: {original!r}")
         elif mutated not in _MODALITY_FLIPS.get(original, ()):
             errors.append(f"invalid modality flip {original!r} -> {mutated!r}")
-        elif not window_mentions_word(provision_window, _MODALITY_CUES[original]):
+        elif not _qualify_span(
+            evidence_span,
+            is_explicit=explicit_support,
+            window=provision_window,
+            rec=audit_rec,
+            predicate=lambda s, c=_MODALITY_CUES[original]: window_mentions_word(s, c),
+        ):
             errors.append(f"provision window lacks modal cue for {original!r}")
     elif kind == "actor_entity_swapped":
         if orig_leaf != original or mut_leaf != mutated:
@@ -1818,7 +2386,14 @@ def audit_mutation_pair(
         elif original == mutated:
             errors.append("actor/entity swap produced identical value")
         else:
-            if not window_mentions_word(provision_window, _actor_surface_forms(original)):
+            orig_forms = _actor_surface_forms(original)
+            if not _qualify_span(
+                evidence_span,
+                is_explicit=explicit_support,
+                window=provision_window,
+                rec=audit_rec,
+                predicate=lambda s, f=orig_forms: window_mentions_word(s, f),
+            ):
                 errors.append(f"provision window does not mention original actor/entity {original!r}")
             if window_mentions_word(provision_window, _actor_surface_forms(mutated)):
                 errors.append(f"provision window mentions replacement actor/entity {mutated!r}")
@@ -1833,7 +2408,13 @@ def audit_mutation_pair(
                 errors.append("shifted date is not ISO YYYY-MM-DD or RFC-3339 timestamp")
             else:
                 new_y = int(mutated[:4])
-                if not _window_supports_iso_date(provision_window, original):
+                if not _qualify_span(
+                    evidence_span,
+                    is_explicit=explicit_support,
+                    window=provision_window,
+                    rec=audit_rec,
+                    predicate=lambda s, rd=original: _window_supports_iso_date(s, rd),
+                ):
                     errors.append(f"provision window lacks operative evidence for date {original!r}")
                 if _window_has_year(provision_window, new_y):
                     errors.append(f"provision window already contains shifted year {new_y}")
@@ -1842,30 +2423,47 @@ def audit_mutation_pair(
                 ):
                     errors.append("sibling field on edited record duplicates shifted ISO date")
         elif isinstance(original, str) and isinstance(mutated, str):
+            is_xsd_duration = (
+                edited_record is not None
+                and len(record_subpath) == 3
+                and record_subpath[0] == "typed_values"
+                and isinstance(record_subpath[1], int)
+                and record_subpath[2] == "value"
+                and isinstance(edited_record.get("typed_values"), list)
+                and 0 <= record_subpath[1] < len(edited_record["typed_values"])
+                and isinstance(edited_record["typed_values"][record_subpath[1]], dict)
+                and edited_record["typed_values"][record_subpath[1]].get("datatype")
+                == "xsd:duration"
+            )
             orig_dur = _DURATION_SIMPLE_RE.fullmatch(original.strip())
             mut_dur = _DURATION_SIMPLE_RE.fullmatch(mutated.strip())
-            if orig_dur and mut_dur:
-                orig_p = _DURATION_DESIGNATOR_TO_PERIOD[orig_dur.group(2)]
-                mut_p = _DURATION_DESIGNATOR_TO_PERIOD[mut_dur.group(2)]
-                if (
-                    edited_record is not None
-                    and len(record_subpath) == 3
-                    and record_subpath[0] == "typed_values"
-                    and isinstance(record_subpath[1], int)
-                    and record_subpath[2] == "value"
-                ):
-                    tv_obj = edited_record["typed_values"][record_subpath[1]]
-                    if isinstance(tv_obj, dict) and "unit" in tv_obj:
-                        errors.append(
-                            "xsd:duration typed_value retains redundant 'unit' field creating internal contradiction"
-                        )
+            if is_xsd_duration:
+                if not orig_dur or not mut_dur:
+                    errors.append(
+                        f"xsd:duration edit must stay within valid W3C Y/M/D duration forms ({original!r} -> {mutated!r})"
+                    )
+                    orig_p = None
+                    mut_p = None
+                else:
+                    orig_p = _XSD_DURATION_DESIGNATOR_TO_PERIOD[orig_dur.group(2)]
+                    mut_p = _XSD_DURATION_DESIGNATOR_TO_PERIOD[mut_dur.group(2)]
+            elif orig_dur and mut_dur:
+                orig_p = _XSD_DURATION_DESIGNATOR_TO_PERIOD[orig_dur.group(2)]
+                mut_p = _XSD_DURATION_DESIGNATOR_TO_PERIOD[mut_dur.group(2)]
             else:
                 orig_p = _match_canonical_period(original)
                 mut_p = _match_canonical_period(mutated)
             if orig_p is None or mut_p is None or orig_p == mut_p:
                 errors.append(f"invalid period swap {original!r} -> {mutated!r}")
             else:
-                if not window_mentions_word(provision_window, _PERIOD_FORMS[orig_p]):
+                if not _qualify_span(
+                    evidence_span,
+                    is_explicit=explicit_support,
+                    window=provision_window,
+                    rec=audit_rec,
+                    component_name=edited_component_name,
+                    predicate=lambda s, p=orig_p: window_mentions_word(s, _PERIOD_FORMS[p]),
+                ):
                     errors.append(f"provision window lacks original period {orig_p!r}")
                 if window_mentions_word(provision_window, _PERIOD_FORMS[mut_p]):
                     errors.append(f"provision window mentions replacement period {mut_p!r}")
@@ -1904,8 +2502,15 @@ def audit_mutation_pair(
                 errors.append("exponent-form numeric leaf is disallowed")
             if _is_year_like(orig_dec, has_decimal_point="." in str(original)):
                 errors.append(f"year-like integer {original!r} is disallowed as an amount")
-            if orig_dec not in window_nums:
-                errors.append(f"original amount {original!r} is absent from provision window")
+            if not _qualify_span(
+                evidence_span,
+                is_explicit=explicit_support,
+                window=provision_window,
+                rec=audit_rec,
+                component_name=edited_component_name,
+                predicate=lambda s, d=orig_dec: d in provision_numbers(s),
+            ):
+                errors.append(f"original amount {original!r} is absent from supporting clause in provision window")
             if mut_dec in window_nums:
                 errors.append(f"mutated amount {mutated!r} appears in provision window")
             if orig_dec == mut_dec:
@@ -1996,6 +2601,7 @@ def build_mutation_suite(
                 provision_window=mutation.provision_window,
                 kind=kind,
                 locator=mutation.locator,
+                support_span=mutation.support_span,
             )
             if audit_errors:
                 raise RuntimeError(
@@ -2025,6 +2631,7 @@ def build_mutation_suite(
                     "artifact_json": artifact_json,
                     "artifact_sha256": artifact_sha,
                     "locator": dict(locator_dict) if role == "defective" else None,
+                    "support_span": mutation.support_span if role == "defective" else None,
                 }
                 cases.append(case_entry)
                 case_identities.append(
@@ -2037,6 +2644,9 @@ def build_mutation_suite(
                         "artifact_sha256": artifact_sha,
                         "generator_model": generator_model,
                         "locator": dict(locator_dict) if role == "defective" else None,
+                        "support_span_sha256": (
+                            text_sha256(mutation.support_span) if role == "defective" else None
+                        ),
                     }
                 )
             break

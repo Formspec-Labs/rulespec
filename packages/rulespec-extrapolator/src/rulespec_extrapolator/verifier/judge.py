@@ -279,6 +279,11 @@ _SUPPORTED_SCHEMA_KEYWORDS: frozenset[str] = frozenset(
 )
 
 
+_VALID_JSON_SCHEMA_TYPES: frozenset[str] = frozenset(
+    {"object", "array", "string", "boolean", "null", "integer", "number"}
+)
+
+
 def _finite_number(value: Any) -> float | None:
     """Convert a JSON int/float (excluding bool) to a finite float without OverflowError."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -290,30 +295,116 @@ def _finite_number(value: Any) -> float | None:
     return numeric if math.isfinite(numeric) else None
 
 
-def _unsupported_schema_keywords(schema: Any, path: str = "$") -> list[str]:
-    """Return errors for schema structures or keywords this stdlib validator cannot enforce."""
+def _validate_schema_definition(schema: Any, path: str = "$", _depth: int = 0) -> list[str]:
+    """Validate caller-provided schema definitions before transport.
+
+    Rejects unsupported keywords, excessive nesting, and malformed keyword
+    value types (e.g. non-list ``enum``, non-string ``required`` entries,
+    non-numeric ``minimum``/``maximum``, or invalid ``type`` declarations) so
+    ``_validate_schema`` never raises ordinary Python exceptions post-transport.
+    """
+    if _depth > MAX_JUDGE_JSON_DEPTH:
+        return [f"{path}: schema nesting exceeds maximum depth {MAX_JUDGE_JSON_DEPTH}"]
     if not isinstance(schema, dict):
         return [f"{path}: schema must be a JSON object"]
     errors: list[str] = []
-    unsupported = sorted(set(schema) - _SUPPORTED_SCHEMA_KEYWORDS)
+    for raw_key in schema:
+        if not isinstance(raw_key, str):
+            errors.append(f"{path}: schema keyword must be a string, got {type(raw_key).__name__}")
+    unsupported = sorted(
+        k for k in schema if isinstance(k, str) and k not in _SUPPORTED_SCHEMA_KEYWORDS
+    )
     if unsupported:
         errors.append(f"{path}: unsupported JSON Schema keyword(s) {unsupported}")
-    props = schema.get("properties")
-    if props is not None:
+
+    for meta_key in ("$schema", "$id", "title", "description"):
+        if meta_key in schema and not isinstance(schema[meta_key], str):
+            errors.append(f"{path}.{meta_key} must be a string")
+
+    if "type" in schema:
+        schema_type = schema["type"]
+        if isinstance(schema_type, str):
+            if schema_type not in _VALID_JSON_SCHEMA_TYPES:
+                errors.append(f"{path}.type has unsupported type {schema_type!r}")
+        elif isinstance(schema_type, list) and schema_type:
+            for idx, entry in enumerate(schema_type):
+                if not isinstance(entry, str) or entry not in _VALID_JSON_SCHEMA_TYPES:
+                    errors.append(f"{path}.type[{idx}] has unsupported type {entry!r}")
+        else:
+            errors.append(f"{path}.type must be a valid JSON Schema type name or nonempty list of names")
+
+    if "enum" in schema:
+        enum_val = schema["enum"]
+        if not isinstance(enum_val, list) or not enum_val:
+            errors.append(f"{path}.enum must be a nonempty list")
+
+    for bound_key in ("minLength", "maxLength", "minItems", "maxItems"):
+        if bound_key in schema:
+            val = schema[bound_key]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                errors.append(f"{path}.{bound_key} must be a non-negative integer")
+    if (
+        isinstance(schema.get("minLength"), int)
+        and not isinstance(schema.get("minLength"), bool)
+        and isinstance(schema.get("maxLength"), int)
+        and not isinstance(schema.get("maxLength"), bool)
+        and schema["minLength"] > schema["maxLength"]
+    ):
+        errors.append(f"{path}.minLength cannot exceed maxLength")
+    if (
+        isinstance(schema.get("minItems"), int)
+        and not isinstance(schema.get("minItems"), bool)
+        and isinstance(schema.get("maxItems"), int)
+        and not isinstance(schema.get("maxItems"), bool)
+        and schema["minItems"] > schema["maxItems"]
+    ):
+        errors.append(f"{path}.minItems cannot exceed maxItems")
+
+    min_num: float | None = None
+    max_num: float | None = None
+    if "minimum" in schema:
+        min_num = _finite_number(schema["minimum"])
+        if min_num is None:
+            errors.append(f"{path}.minimum must be a finite number")
+    if "maximum" in schema:
+        max_num = _finite_number(schema["maximum"])
+        if max_num is None:
+            errors.append(f"{path}.maximum must be a finite number")
+    if min_num is not None and max_num is not None and min_num > max_num:
+        errors.append(f"{path}.minimum cannot exceed maximum")
+
+    if "required" in schema:
+        req = schema["required"]
+        if not isinstance(req, list) or any(not isinstance(item, str) for item in req):
+            errors.append(f"{path}.required must be a list of strings")
+
+    if "properties" in schema:
+        props = schema["properties"]
         if not isinstance(props, dict):
             errors.append(f"{path}.properties must be an object")
         else:
             for key, sub in props.items():
-                errors.extend(_unsupported_schema_keywords(sub, f"{path}.properties.{key}"))
-    add_props = schema.get("additionalProperties")
-    if add_props is not None and not isinstance(add_props, bool):
+                if not isinstance(key, str):
+                    errors.append(f"{path}.properties key must be a string")
+                    continue
+                errors.extend(_validate_schema_definition(sub, f"{path}.properties.{key}", _depth + 1))
+
+    if "additionalProperties" in schema:
+        add_props = schema["additionalProperties"]
         if isinstance(add_props, dict):
-            errors.extend(_unsupported_schema_keywords(add_props, f"{path}.additionalProperties"))
-        else:
+            errors.extend(
+                _validate_schema_definition(add_props, f"{path}.additionalProperties", _depth + 1)
+            )
+        elif not isinstance(add_props, bool):
             errors.append(f"{path}.additionalProperties must be a boolean or schema object")
-    items = schema.get("items")
-    if items is not None:
-        errors.extend(_unsupported_schema_keywords(items, f"{path}.items"))
+
+    if "items" in schema:
+        items = schema["items"]
+        if not isinstance(items, dict):
+            errors.append(f"{path}.items must be a schema object")
+        else:
+            errors.extend(_validate_schema_definition(items, f"{path}.items", _depth + 1))
+
     return errors
 
 
@@ -471,12 +562,8 @@ class CrossFamilyJudgeHarness:
             or self.provision_chars < 1
         ):
             return f"provision_chars={self.provision_chars!r} must be a positive integer"
-        if (
-            isinstance(self.escalate_below, bool)
-            or not isinstance(self.escalate_below, (int, float))
-            or not math.isfinite(float(self.escalate_below))
-            or not (0.0 <= float(self.escalate_below) <= 1.0)
-        ):
+        esc = _finite_number(self.escalate_below)
+        if esc is None or not (0.0 <= esc <= 1.0):
             return f"escalate_below={self.escalate_below!r} must lie in [0, 1]"
         return None
 
@@ -536,7 +623,7 @@ class CrossFamilyJudgeHarness:
                 artifact_sha256=art_sha,
             )
 
-        schema_def_errors = _unsupported_schema_keywords(schema)
+        schema_def_errors = _validate_schema_definition(schema)
         if schema_def_errors:
             return JudgeCall(
                 payload=None,
