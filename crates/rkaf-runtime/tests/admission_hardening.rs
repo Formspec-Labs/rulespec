@@ -164,3 +164,35 @@ fn real_position_selector_fixture_passes_strict_raw_admission() {
     parse_test_case_bytes(&wrapped_bytes)
         .expect("schema-valid oa:TextPositionSelector with rkaf:coordinateSystem must pass");
 }
+
+#[test]
+fn unknown_cascade_context_key_returns_malformed_test_case_across_raw_and_value_apis() {
+    let fixture_val = json!({
+        "@type": "rkaf:BehaviorTestCase",
+        "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
+        "rkaf:cascadeSeed": "A",
+        "cascadeContext": {
+            "operation": "add-end",
+            "targetCitation": "40 CFR 60",
+            "unexpectedContextKey": true
+        },
+        "rkaf:input": { "@graph": [{ "@id": "A", "@type": "rkaf:Assertion" }] }
+    });
+    let fixture_raw = serde_json::to_string(&fixture_val).expect("serialize fixture");
+
+    let raw_parse_err = parse_test_case_bytes(fixture_raw.as_bytes()).unwrap_err();
+    let raw_eval_err = Runtime::evaluate_json(&fixture_raw).unwrap_err();
+    let value_eval_err = Runtime::evaluate(&fixture_val).unwrap_err();
+
+    for (label, err) in [
+        ("parse_test_case_bytes", raw_parse_err),
+        ("Runtime::evaluate_json", raw_eval_err),
+        ("Runtime::evaluate", value_eval_err),
+    ] {
+        assert!(
+            matches!(err, RuntimeError::MalformedTestCase(ref m) if m.contains("unexpectedContextKey")),
+            "{label} must emit MalformedTestCase for unknown cascadeContext key, got {err:?}"
+        );
+        assert_eq!(err.iri_tag(), "rkaf:MalformedTestCase", "{label} tag mismatch");
+    }
+}

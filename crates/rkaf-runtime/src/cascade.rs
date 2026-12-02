@@ -175,14 +175,16 @@ const CASCADE_EDGES: &[&str] = &[
 fn parse_cascade_as_of(
     test_case: &Value,
 ) -> Result<Option<DateTime<FixedOffset>>, RuntimeError> {
-    let as_of_raw = test_case.get("rkaf:cascadeAsOf").and_then(Value::as_str);
-    match as_of_raw {
-        Some(s) => Ok(Some(parse_rfc3339(s).map_err(|e| {
+    match test_case.get("rkaf:cascadeAsOf") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(parse_rfc3339(s).map_err(|e| {
             RuntimeError::MalformedTestCase(format!(
                 "rkaf:cascadeAsOf value {s:?} is not valid RFC-3339: {e}"
             ))
         })?)),
-        None => Ok(None),
+        Some(other) => Err(RuntimeError::MalformedTestCase(format!(
+            "rkaf:cascadeAsOf must be an RFC-3339 string, got {other}"
+        ))),
     }
 }
 
@@ -359,36 +361,40 @@ fn is_active(
     as_of: Option<&DateTime<FixedOffset>>,
     graph: &Graph,
 ) -> Result<bool, RuntimeError> {
-    // (a) lifecycle-state exclusion
-    if let Some(s) = node
-        .get("rkaf:consumerLifecycleState")
-        .and_then(Value::as_str)
-    {
-        if matches!(
-            s,
-            "rkaf:staleForCurrentUse" | "rkaf:retired" | "rkaf:withdrawn"
-        ) {
-            return Ok(false);
-        }
-    }
-    // (b) effective-period exclusion (only when as_of is set)
-    let Some(as_of_ts) = as_of else {
-        return Ok(true);
-    };
-    let Some(period_iri) = node.get("rkaf:hasEffectivePeriod").and_then(Value::as_str) else {
-        // No period declared → active by default.
-        return Ok(true);
-    };
     let node_id = node
         .get("@id")
         .and_then(Value::as_str)
         .unwrap_or("<unknown>");
-    // Dangling-IRI exclusion: a node declares a temporal scope but the
-    // referenced EffectivePeriod is not in the graph. Mirror the
-    // malformed-timestamp branch below — error loudly rather than silently
-    // returning Ok(true). Silent acceptance would let typos and missing
-    // nodes pass the as_of filter unchecked, which is exactly the
-    // strictness gap Plan 7c began closing for timestamp parsing.
+    // (a) lifecycle-state exclusion precedes effective-period validation (spec §2.4, §2.7).
+    match node.get("rkaf:consumerLifecycleState") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => {
+            if matches!(
+                s.as_str(),
+                "rkaf:staleForCurrentUse" | "rkaf:retired" | "rkaf:withdrawn"
+            ) {
+                return Ok(false);
+            }
+        }
+        Some(other) => {
+            return Err(RuntimeError::MalformedTestCase(format!(
+                "node {node_id} declares non-string rkaf:consumerLifecycleState {other}"
+            )));
+        }
+    }
+    // (b) effective-period validation and interval exclusion (when as_of is set).
+    let Some(as_of_ts) = as_of else {
+        return Ok(true);
+    };
+    let period_iri = match node.get("rkaf:hasEffectivePeriod") {
+        None | Some(Value::Null) => return Ok(true),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+        Some(other) => {
+            return Err(RuntimeError::MalformedTestCase(format!(
+                "node {node_id} declares non-string or blank rkaf:hasEffectivePeriod {other}"
+            )));
+        }
+    };
     let Some(period) = graph.find(period_iri) else {
         return Err(RuntimeError::MalformedTestCase(format!(
             "node {node_id} declares rkaf:hasEffectivePeriod {period_iri:?} but no such EffectivePeriod node exists in the graph"
@@ -401,21 +407,35 @@ fn is_active(
             ))
         })
     };
-    if let Some(s) = period
-        .get("rkaf:effectivePeriodStart")
-        .and_then(Value::as_str)
-    {
-        let start = parse_field("effectivePeriodStart", s)?;
-        if *as_of_ts < start {
-            return Ok(false);
+    // Validate BOTH declared bounds (and reject non-string or missing required start)
+    // BEFORE interval comparison so a future start cannot mask a malformed end.
+    let start = match period.get("rkaf:effectivePeriodStart") {
+        Some(Value::String(s)) => parse_field("effectivePeriodStart", s)?,
+        Some(other) => {
+            return Err(RuntimeError::MalformedTestCase(format!(
+                "node {node_id} EffectivePeriod.effectivePeriodStart must be an RFC-3339 string, got {other}"
+            )));
         }
+        None => {
+            return Err(RuntimeError::MalformedTestCase(format!(
+                "node {node_id} EffectivePeriod {period_iri:?} is missing required rkaf:effectivePeriodStart"
+            )));
+        }
+    };
+    let end = match period.get("rkaf:effectivePeriodEnd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(parse_field("effectivePeriodEnd", s)?),
+        Some(other) => {
+            return Err(RuntimeError::MalformedTestCase(format!(
+                "node {node_id} EffectivePeriod.effectivePeriodEnd must be an RFC-3339 string, got {other}"
+            )));
+        }
+    };
+    if *as_of_ts < start {
+        return Ok(false);
     }
-    if let Some(e) = period
-        .get("rkaf:effectivePeriodEnd")
-        .and_then(Value::as_str)
-    {
-        let end = parse_field("effectivePeriodEnd", e)?;
-        if *as_of_ts > end {
+    if let Some(end_ts) = end {
+        if *as_of_ts > end_ts {
             return Ok(false);
         }
     }
@@ -816,5 +836,148 @@ mod tests {
         };
         let affected = closure_with_scope("sec-2015", None, Some(scope), &graph).unwrap();
         assert_eq!(affected, vec!["sec-2015"]);
+    }
+
+    #[test]
+    fn future_start_does_not_mask_malformed_end_or_wrong_type_bounds() {
+        // 1. Valid future start paired with malformed effectivePeriodEnd MUST yield MalformedTestCase.
+        let payload_bad_end = json!({
+            "@graph": [
+                {
+                    "@id": "sec-2015",
+                    "@type": "rkaf:Artifact",
+                    "rkaf:hasRegulatoryIdentifier": "urn:rkaf:us:usc:7:2015"
+                },
+                {
+                    "@id": "child-future-bad-end",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 U.S.C. § 2015(d)(2)(A)",
+                    "rkaf:derivedFromFragment": "sec-2015",
+                    "rkaf:hasEffectivePeriod": "ep-bad-end"
+                },
+                {
+                    "@id": "ep-bad-end",
+                    "@type": "rkaf:EffectivePeriod",
+                    "rkaf:effectivePeriodStart": "2030-01-01T00:00:00Z",
+                    "rkaf:effectivePeriodEnd": "not-an-end-date"
+                }
+            ]
+        });
+        let graph = Graph::from_payload(&payload_bad_end).unwrap();
+        let as_of = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z").unwrap();
+        let scope = CascadeScope {
+            target_citation: "urn:rkaf:us:usc:7:2015",
+            operation: AmendmentOperation::AddEnd,
+        };
+        let err = closure_with_scope("sec-2015", Some(&as_of), Some(scope), &graph).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::MalformedTestCase(ref m) if m.contains("effectivePeriodEnd")),
+            "expected MalformedTestCase for malformed end despite future start, got {err:?}"
+        );
+
+        // 2. Non-string effectivePeriodStart MUST yield MalformedTestCase (not silently skipped).
+        let payload_int_start = json!({
+            "@graph": [
+                { "@id": "A", "@type": "rkaf:Assertion" },
+                {
+                    "@id": "B",
+                    "@type": "rkaf:Assertion",
+                    "rkaf:justifiedByAssertion": "A",
+                    "rkaf:hasEffectivePeriod": "ep-int"
+                },
+                {
+                    "@id": "ep-int",
+                    "@type": "rkaf:EffectivePeriod",
+                    "rkaf:effectivePeriodStart": 20260101
+                }
+            ]
+        });
+        let graph_int = Graph::from_payload(&payload_int_start).unwrap();
+        let err_int = closure("A", Some(&as_of), &graph_int).unwrap_err();
+        assert!(
+            matches!(err_int, RuntimeError::MalformedTestCase(ref m) if m.contains("effectivePeriodStart")),
+            "expected MalformedTestCase for non-string start, got {err_int:?}"
+        );
+
+        // 3. Non-string hasEffectivePeriod and non-string cascadeAsOf MUST yield MalformedTestCase.
+        let payload_int_ref = json!({
+            "@graph": [
+                { "@id": "A", "@type": "rkaf:Assertion" },
+                {
+                    "@id": "B",
+                    "@type": "rkaf:Assertion",
+                    "rkaf:justifiedByAssertion": "A",
+                    "rkaf:hasEffectivePeriod": 42
+                }
+            ]
+        });
+        let graph_ref = Graph::from_payload(&payload_int_ref).unwrap();
+        let err_ref = closure("A", Some(&as_of), &graph_ref).unwrap_err();
+        assert!(
+            matches!(err_ref, RuntimeError::MalformedTestCase(ref m) if m.contains("hasEffectivePeriod")),
+            "expected MalformedTestCase for non-string period reference, got {err_ref:?}"
+        );
+
+        let tc_bad_as_of = json!({
+            "rkaf:behaviorContract": "rkaf:CascadeClosureV1",
+            "rkaf:cascadeSeed": "A",
+            "rkaf:cascadeAsOf": 20260601,
+            "rkaf:input": { "@graph": [{ "@id": "A", "@type": "rkaf:Assertion" }] }
+        });
+        let graph_a = Graph::from_payload(&tc_bad_as_of["rkaf:input"]).unwrap();
+        let err_as_of = evaluate(&tc_bad_as_of, &graph_a).unwrap_err();
+        assert!(
+            matches!(err_as_of, RuntimeError::MalformedTestCase(ref m) if m.contains("cascadeAsOf")),
+            "expected MalformedTestCase for non-string cascadeAsOf, got {err_as_of:?}"
+        );
+    }
+
+    #[test]
+    fn canonical_section_usc_urn_matches_display_and_extension_subdivisions() {
+        // Interoperability pin: canonical section-level rkaf:us-usc URN (spec/rkaf-rulemaking.md §5.2)
+        // matches BOTH display parenthesized subdivisions and the §2.7 colon-delimited extension.
+        let payload = json!({
+            "@graph": [
+                {
+                    "@id": "sec-2015",
+                    "@type": "rkaf:Artifact",
+                    "rkaf:hasRegulatoryIdentifier": "urn:rkaf:us:usc:7:2015"
+                },
+                {
+                    "@id": "display-child",
+                    "@type": "rkaf:Assertion",
+                    "citation": "7 U.S.C. § 2015(d)(2)(A)",
+                    "rkaf:derivedFromFragment": "sec-2015"
+                },
+                {
+                    "@id": "extension-child",
+                    "@type": "rkaf:Assertion",
+                    "citation": "urn:rkaf:us:usc:7:2015:d:2",
+                    "rkaf:derivedFromFragment": "sec-2015"
+                },
+                {
+                    "@id": "section-level-rule",
+                    "@type": "rkaf:Assertion",
+                    "citation": "7 USC 2015",
+                    "rkaf:derivedFromFragment": "sec-2015"
+                }
+            ]
+        });
+        let graph = Graph::from_payload(&payload).unwrap();
+        let tc = json!({
+            "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
+            "rkaf:cascadeSeed": "sec-2015",
+            "cascadeContext": { "operation": "add-end" },
+            "rkaf:input": payload
+        });
+        let verdict = evaluate_scoped(&tc, &graph).unwrap();
+        assert_eq!(
+            verdict.output["affectedSet"],
+            json!(["sec-2015", "section-level-rule"])
+        );
+        assert_eq!(
+            verdict.output["algorithm"],
+            json!("rkaf:CascadeClosureScopedV1")
+        );
     }
 }

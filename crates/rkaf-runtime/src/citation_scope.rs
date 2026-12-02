@@ -380,12 +380,19 @@ fn parse_display_citation(normalized: &str) -> Option<ParsedCitation> {
     }
 }
 
-/// Parse a statutory or regulatory citation into its canonical comparison key.
+/// Parse a statutory or regulatory citation into its comparison key.
 ///
-/// Maps both canonical `urn:rkaf:us:{cfr,usc}:...` regulatory identifiers
-/// (`spec/rkaf-rulemaking.md` §5.2) and normalized display citations
-/// (`40 CFR 60.1`, `7 U.S.C. § 2015(d)`, `IRC § 63`) onto the same structured
-/// key so mixed-format cascade scopes match reliably.
+/// Unifies:
+/// - canonical `rkaf:us-cfr` (`urn:rkaf:us:cfr:<title>:<part>[.<section>]`) and
+///   section-level `rkaf:us-usc` (`urn:rkaf:us:usc:<title>:<section>`) URNs
+///   defined in `spec/rkaf-rulemaking.md` §5.2;
+/// - the `rkaf:CascadeClosureScopedV1` colon-delimited U.S. Code subdivision
+///   input extension (`urn:rkaf:us:usc:<title>:<section>:<subdiv>[:...]`)
+///   specified in `spec/rkaf-behavior.md` §2.7; and
+/// - normalized display citations (`40 CFR 60.1`, `7 U.S.C. § 2015(d)`,
+///   `IRC § 63`)
+///
+/// onto one structured key so mixed-format cascade scopes match reliably.
 pub fn parse_citation(citation: &str) -> ParsedCitation {
     let normalized = normalize_citation(citation);
     if normalized.is_empty() {

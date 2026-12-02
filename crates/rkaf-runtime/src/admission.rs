@@ -359,14 +359,6 @@ struct ResolutionContextEnvelope {
 }
 
 #[derive(Debug, Deserialize)]
-struct CascadeContextEnvelope {
-    #[serde(rename = "operation")]
-    _operation: Option<Value>,
-    #[serde(rename = "targetCitation")]
-    _target_citation: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
 struct BehaviorTestCaseEnvelope {
     #[serde(rename = "@context")]
     _context: Option<Value>,
@@ -409,7 +401,7 @@ struct BehaviorTestCaseEnvelope {
     #[serde(rename = "resolutionContext")]
     _resolution_context: Option<ResolutionContextEnvelope>,
     #[serde(rename = "cascadeContext")]
-    _cascade_context: Option<CascadeContextEnvelope>,
+    _cascade_context: Option<Value>,
 }
 
 /// Schema-derived field allowlists for OA selectors (`constraints/core/source-fragment.cue`).
@@ -572,6 +564,22 @@ pub fn validate_graph_buffered_fields(payload: &Value, path: &str) -> Result<(),
 }
 
 fn validate_buffered_test_case_fields(value: &Value) -> Result<(), RuntimeError> {
+    if let Some(ctx) = value.get("cascadeContext") {
+        if !ctx.is_null() {
+            let Some(obj) = ctx.as_object() else {
+                return Err(RuntimeError::MalformedTestCase(
+                    "cascadeContext must be a JSON object".into(),
+                ));
+            };
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "operation" | "targetCitation") {
+                    return Err(RuntimeError::MalformedTestCase(format!(
+                        "cascadeContext contains unknown field {key:?}"
+                    )));
+                }
+            }
+        }
+    }
     if let Some(input) = value.get("rkaf:input") {
         validate_graph_buffered_fields(input, "$.rkaf:input")?;
     }
