@@ -63,7 +63,10 @@ class VerifierBoardError(ValueError):
 def _validate_unit_score(value: Any, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise VerifierBoardError(f"{label} must be a finite number in [0, 1], got {value!r}")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError:
+        raise VerifierBoardError(f"{label} overflows finite float range") from None
     if not math.isfinite(numeric) or not (0.0 <= numeric <= 1.0):
         raise VerifierBoardError(f"{label} must lie in [0, 1], got {value!r}")
     return numeric
@@ -298,6 +301,14 @@ def judge_call_to_run_row(
     ):
         raise VerifierBoardError("case is missing valid case_id or content digests")
 
+    if not call.artifact_sha256 or call.artifact_sha256 != artifact_sha:
+        raise VerifierBoardError(
+            f"judge call artifact_sha256 {call.artifact_sha256!r} is missing or disagrees with case {case_id!r} ({artifact_sha!r})"
+        )
+    if call.ok and not call.provision_window:
+        raise VerifierBoardError(
+            f"judge call for {case_id!r} is missing provision_window binding"
+        )
     if call.provision_window and text_sha256(call.provision_window) != provision_sha:
         raise VerifierBoardError(
             f"judge call provision_window digest disagrees with case {case_id!r}"
@@ -511,7 +522,14 @@ def fold_verifier_board(
     false_alarm_ceiling: float = DEFAULT_FALSE_ALARM_CEILING,
     allow_partial: bool = False,
 ) -> dict[str, Any]:
-    """Fold one or more comparable verifier runs into a ranked leaderboard."""
+    """Fold one or more comparable verifier runs into a ranked leaderboard.
+
+    When ``suite`` is supplied, all runs and locators are verified against that
+    trusted reference suite and its digest. When ``suite`` is omitted
+    (runs-only folding), all runs are verified for mutual consistency against
+    ``runs[0]["suite"]``; across trust boundaries, pass the independently
+    trusted ``suite`` or verify ``board["suite_sha256"]``.
+    """
     if not runs:
         raise VerifierBoardError("at least one verifier run is required")
     if isinstance(false_alarm_ceiling, bool) or not isinstance(

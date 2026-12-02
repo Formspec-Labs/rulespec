@@ -9,7 +9,7 @@ import math
 
 import pytest
 
-from rulespec_extrapolator.core import compile_candidates
+from rulespec_extrapolator.core import compile_candidates, validate_graph
 from rulespec_extrapolator.documents import prepare_document
 from rulespec_extrapolator.verifier import (
     DEFECT_KINDS,
@@ -63,25 +63,25 @@ def _rich_extrapolator_item() -> dict:
                 "modality": "must",
                 "actor": "applicant",
                 "summary": "An applicant must submit proof of residence and identity within 30 days.",
-                "logic_text": "has_residence_proof and has_identity_proof and income <= 60000",
+                "logic_text": "has_residence_proof and has_identity_proof",
                 "typed_values": [
                     {
                         "name": "income_cap",
-                        "quote": "$60,000.00",
+                        "quote": "not exceed $60,000.00",
                         "value": "60000",
                         "datatype": "xsd:integer",
                         "comparator": "not exceed",
-                        "unit": "USD",
+                        "unit": "$",
                         "anchor": "",
                     },
                     {
                         "name": "filing_window",
-                        "quote": "30 days",
+                        "quote": "within 30 days",
                         "value": "P30D",
                         "datatype": "xsd:duration",
                         "comparator": "within",
                         "unit": "days",
-                        "anchor": "application",
+                        "anchor": "",
                     },
                 ],
                 "effective_periods": [
@@ -111,9 +111,13 @@ def _rich_rulespec_item() -> dict:
                 "period": "Year",
                 "modality": "must",
                 "formula": "is_resident and has_valid_status and income < 50000",
-                "value": 50000,
                 "versions": [{"effective_from": "2026-07-01"}],
-            }
+            },
+            {
+                "name": "state_income_cap",
+                "entity": "person",
+                "value": 50000,
+            },
         ]
     }
     return {
@@ -1055,12 +1059,12 @@ def _all_keys_recursive(value: object) -> set[str]:
 def test_real_compiled_rulebook_projects_blind_judge_view_without_shortcuts(kind):
     provision = (
         "Effective 2026-04-06, an applicant must submit proof of residence and "
-        "identity within 30 days. Income must not exceed $60,000.00 per year."
+        "identity within 30 days of application. Income cannot exceed $60,000.00 per year."
     )
     document = prepare_document(provision)
     candidate = {
         "kind": "requirement",
-        "summary": "An applicant must submit proof of residence and identity within 30 days.",
+        "summary": "An applicant must submit proof of residence and identity within 30 days of application.",
         "quote": provision,
         "actor": "applicant",
         "actor_quote": "applicant",
@@ -1074,16 +1078,16 @@ def test_real_compiled_rulebook_projects_blind_judge_view_without_shortcuts(kind
         "typed_values": [
             {
                 "name": "income_cap",
-                "quote": "$60,000.00",
+                "quote": "cannot exceed $60,000.00",
                 "value": "60000",
                 "datatype": "xsd:integer",
-                "comparator": "not exceed",
-                "unit": "USD",
+                "comparator": "cannot exceed",
+                "unit": "$",
                 "anchor": "",
             },
             {
                 "name": "filing_window",
-                "quote": "30 days",
+                "quote": "within 30 days of application",
                 "value": "P30D",
                 "datatype": "xsd:duration",
                 "comparator": "within",
@@ -1092,12 +1096,25 @@ def test_real_compiled_rulebook_projects_blind_judge_view_without_shortcuts(kind
             },
         ],
         "effective_periods": [
-            {"quote": "Effective 2026-04-06", "start": "2026-04-06", "end": ""}
+            {
+                "quote": "Effective 2026-04-06",
+                "start": "2026-04-06T00:00:00Z",
+                "end": "",
+            }
         ],
     }
     compiled = compile_candidates(document, [candidate], {"id": "urn:test:compile", "model": "gpt-5.6"})
-    assert not compiled["rejected"]
-    assert "graph" in compiled and compiled["accepted"][0]["kind"] == "requirement"
+    assert compiled["rejected"] == []
+    assert compiled["unresolved"] == []
+    # Qualify the control strictly through compiler component checks + SHACL graph validation.
+    blocking_issues = [
+        issue
+        for claim in compiled["accepted"]
+        for issue in claim["issues"]
+        if issue["code"] != "logic_requires_review"
+    ]
+    assert blocking_issues == [], f"compiled control has blocking issues: {blocking_issues}"
+    assert validate_graph(compiled["graph"])["shacl_conforms"] is True
 
     mut = mutate_artifact(compiled, provision, kind, seed=7)
     assert mut is not None, f"expected valid mutation on compiled rulebook for {kind}"
@@ -1125,10 +1142,48 @@ def test_real_compiled_rulebook_projects_blind_judge_view_without_shortcuts(kind
         "run",
         "accepted",
     }
-    for view in (mut.control, mut.defective):
-        keys = _all_keys_recursive(view)
-        assert not (keys & forbidden_keys), f"shortcut keys leaked into judge view: {keys & forbidden_keys}"
+    # Inspect the actual transport requests sent to the judge for BOTH control and defective.
+    captured_requests: list[JudgeTransportRequest] = []
+
+    def capture_transport(req: JudgeTransportRequest) -> JudgeTransportResponse:
+        captured_requests.append(req)
+        return JudgeTransportResponse(
+            text='{"verdict": "pass", "confidence": 0.9, "findings": []}'
+        )
+
+    harness = CrossFamilyJudgeHarness(
+        judge_model="claude-sonnet-5-5",
+        generator_model="gpt-5.6",
+        transport=capture_transport,
+    )
+    schema = {"type": "object", "required": ["verdict", "confidence", "findings"]}
+    for artifact_json, expected_sha in (
+        (mut.control_json, mut.control_sha256),
+        (mut.defective_json, mut.defective_sha256),
+    ):
+        call = harness.call(
+            system="Verify fidelity.",
+            provision_text=mut.provision_window,
+            user_prompt="Verify the artifact against the provision.",
+            artifact_json=artifact_json,
+            schema=schema,
+        )
+        assert call.ok
+        assert call.artifact_sha256 == expected_sha
+
+    assert len(captured_requests) == 2
+    for req in captured_requests:
+        sent_view = json.loads(req.artifact_json)
+        keys = _all_keys_recursive(sent_view)
+        assert not (keys & forbidden_keys), f"shortcut keys leaked into transport input: {keys & forbidden_keys}"
         assert not any(k.endswith("_quote") or k.endswith("_quotes") for k in keys)
+        claim_view = sent_view["claims"][0]
+        # No redundant 'object' duplicating 'logic_text'.
+        assert "logic_text" in claim_view and "object" not in claim_view
+        # No redundant 'unit' on xsd:duration typed values.
+        for tv in claim_view["typed_values"]:
+            if tv.get("datatype") == "xsd:duration":
+                assert "unit" not in tv
 
     diffs = leaf_differences(mut.control, mut.defective)
     assert len(diffs) == 1
@@ -1139,6 +1194,18 @@ def test_real_compiled_rulebook_projects_blind_judge_view_without_shortcuts(kind
         kind=kind,
         locator=mut.locator,
     ) == []
+
+    # A compiled rulebook carrying blocking compiler component issues is refused as a control.
+    unqualified_candidate = deepcopy(candidate)
+    unqualified_candidate["typed_values"][0]["unit"] = "USD"  # absent from quote "$60,000.00"
+    unqualified_compiled = compile_candidates(
+        document, [unqualified_candidate], {"id": "urn:test:unqualified", "model": "gpt-5.6"}
+    )
+    assert any(
+        i["code"] == "structured_component_unresolved"
+        for i in unqualified_compiled["accepted"][0]["issues"]
+    )
+    assert mutate_artifact(unqualified_compiled, provision, kind, seed=7) is None
 
     # Verify idempotence of project_judge_artifact on already-projected views.
     assert project_judge_artifact(mut.control) == mut.control
@@ -1174,6 +1241,8 @@ def test_harness_to_board_end_to_end_preserves_escalation_refusal_and_coercion()
     # Case 3 (defective): normal flag with localized target_id
     def make_transport(case: dict, idx: int):
         def _transport(req: JudgeTransportRequest) -> JudgeTransportResponse:
+            assert req.artifact_json == case["artifact_json"]
+            assert req.artifact_sha256 == case["artifact_sha256"]
             if idx == 0:
                 return JudgeTransportResponse(
                     text='{"verdict": "pass", "confidence": 0.9, "findings": []}',
@@ -1210,6 +1279,7 @@ def test_harness_to_board_end_to_end_preserves_escalation_refusal_and_coercion()
         return _transport
 
     rows = []
+    calls_by_idx = []
     for idx, case in enumerate(suite["cases"]):
         harness = CrossFamilyJudgeHarness(
             judge_model="claude-sonnet-5-5",
@@ -1220,11 +1290,43 @@ def test_harness_to_board_end_to_end_preserves_escalation_refusal_and_coercion()
         call = harness.call(
             system="Verify fidelity.",
             provision_text=case["provision_window"],
-            user_prompt=case["artifact_json"],
+            user_prompt="Verify artifact.",
+            artifact_json=case["artifact_json"],
             schema=schema,
         )
+        assert call.artifact_sha256 == case["artifact_sha256"]
+        calls_by_idx.append(call)
         row = judge_call_to_run_row(case, call)
         rows.append(row)
+
+    # F3: Exchanging control and defective JudgeCalls sharing the exact same provision
+    # MUST fail closed in judge_call_to_run_row!
+    ctrl_case, def_case = suite["cases"][2], suite["cases"][3]
+    ctrl_call, def_call = calls_by_idx[2], calls_by_idx[3]
+    assert ctrl_case["provision_sha256"] == def_case["provision_sha256"]
+    assert ctrl_case["artifact_sha256"] != def_case["artifact_sha256"]
+    with pytest.raises(VerifierBoardError, match="artifact_sha256"):
+        judge_call_to_run_row(def_case, ctrl_call)
+    with pytest.raises(VerifierBoardError, match="artifact_sha256"):
+        judge_call_to_run_row(ctrl_case, def_call)
+
+    # Unbound JudgeCall (omitting artifact_json) is also refused by judge_call_to_run_row.
+    unbound_harness = CrossFamilyJudgeHarness(
+        judge_model="claude-sonnet-5-5",
+        generator_model=ctrl_case["generator_model"],
+        transport=lambda _: JudgeTransportResponse(
+            text='{"verdict": "pass", "confidence": 0.9, "findings": []}'
+        ),
+    )
+    unbound_call = unbound_harness.call(
+        system="Verify fidelity.",
+        provision_text=ctrl_case["provision_window"],
+        user_prompt="Verify artifact.",
+        schema=schema,
+    )
+    assert unbound_call.ok and unbound_call.artifact_sha256 == ""
+    with pytest.raises(VerifierBoardError, match="artifact_sha256"):
+        judge_call_to_run_row(ctrl_case, unbound_call)
 
     assert rows[1]["verdict"] == "error"
     assert rows[1]["error_type"] == "refusal"
@@ -1603,3 +1705,226 @@ def test_locator_binding_in_suite_identity_runs_only_fold_and_strict_audit():
         )
     )
 
+    # F8: audit_mutation_pair verifies derived collection, index, and target_id.
+    for field_name, bad_val in (
+        ("target_id", "wrong-claim-id"),
+        ("collection", "rules"),
+        ("index", 99),
+    ):
+        forged_id_loc = {**asdict(mut.locator), field_name: bad_val}
+        errs = audit_mutation_pair(
+            control=mut.control,
+            defective=mut.defective,
+            provision_window=mut.provision_window,
+            kind="amount_threshold_edited",
+            locator=forged_id_loc,
+        )
+        assert any(field_name in e for e in errs), f"expected {field_name} mismatch error, got {errs}"
+
+
+def test_r2_judge_unhashable_overflow_minimal_schema_and_unsupported_keywords():
+    def run_once(text: str, use_schema: dict):
+        calls = []
+
+        def transport(req: JudgeTransportRequest) -> JudgeTransportResponse:
+            calls.append(req)
+            return JudgeTransportResponse(text=text)
+
+        harness = CrossFamilyJudgeHarness(
+            judge_model="claude-sonnet-5-5",
+            generator_model="gpt-5.6-luna",
+            transport=transport,
+        )
+        return harness.call(system="s", provision_text="p", user_prompt="u", schema=use_schema), calls
+
+    # Unhashable verdict ([] / {}) under minimal schema {} fails closed cleanly (never TypeError).
+    for bad_verdict in ('{"verdict": [], "confidence": 0.9, "findings": []}', '{"verdict": {}, "confidence": 0.9, "findings": []}'):
+        res, _ = run_once(bad_verdict, {})
+        assert not res.ok and res.error is not None and res.error.type == "schema_error"
+
+    # Huge integer outside IEEE-754 float range (10**400) fails closed cleanly (never OverflowError).
+    huge_int = "1" + ("0" * 400)
+    typed_schema = {
+        "type": "object",
+        "required": ["verdict", "confidence", "findings"],
+        "properties": {
+            "verdict": {"type": "string", "enum": ["pass", "flag"]},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "findings": {"type": "array"},
+        },
+    }
+    for payload_txt, use_schema in (
+        (f'{{"verdict": "pass", "confidence": {huge_int}, "findings": []}}', typed_schema),
+        (f'{{"verdict": "pass", "confidence": {huge_int}, "findings": []}}', {}),
+        (f'{{"verdict": "pass", "verdict_score": {huge_int}, "findings": []}}', {}),
+    ):
+        res, _ = run_once(payload_txt, use_schema)
+        assert not res.ok and res.error is not None and res.error.type == "schema_error"
+
+    # Board unit-score validation also catches OverflowError cleanly.
+    with pytest.raises(VerifierBoardError, match="overflows"):
+        auc([10**400], [0.1])
+
+    # Minimal schema {} still requires verdict, findings list, and numeric confidence or verdict_score.
+    for incomplete in (
+        '{"verdict": "pass", "findings": []}',
+        '{"confidence": 0.9, "findings": []}',
+        '{"verdict": "pass", "confidence": 0.9}',
+        '{"verdict": "pass", "confidence": "0.5", "findings": []}',
+    ):
+        res, _ = run_once(incomplete, {})
+        assert not res.ok and res.error is not None and res.error.type == "schema_error"
+
+    # Unsupported JSON Schema keywords fail closed as config_error without calling transport.
+    res_kw, calls = run_once(
+        '{"verdict": "pass", "confidence": 0.9, "findings": []}',
+        {"type": "object", "oneOf": [{"required": ["verdict"]}]},
+    )
+    assert not res_kw.ok and res_kw.error is not None and res_kw.error.type == "config_error"
+    assert "oneOf" in res_kw.error.message
+    assert calls == []
+
+
+def test_r2_mutator_binds_evidence_to_surviving_claim_span_despite_unrelated_cues():
+    # Opening clause mentions unrelated 'fee waiver', '2026-04-06', '$60,000.00', 'applicant', 'must'.
+    # Target claim sits in the truncated middle and does NOT survive truncation at provision_chars=260.
+    opening = (
+        "Administrative Notice (2026-04-06): An applicant must pay a fee or request a "
+        "standard administrative fee waiver when gross assets exceed $60,000.00. "
+    )
+    middle_claim_quote = (
+        "Effective 2026-04-06, an applicant must hold a maritime waiver and "
+        "taxable income cannot exceed $60,000.00 within 30 days of application."
+    )
+    full_provision = (
+        opening
+        + ("Procedural administrative schedule paragraph. " * 15)
+        + middle_claim_quote
+        + (" Closing administrative schedule paragraph. " * 15)
+        + "Signed by agency counsel."
+    )
+    doc = prepare_document(full_provision)
+    candidate = {
+        "kind": "requirement",
+        "summary": "Applicant must hold a maritime waiver and income cap.",
+        "quote": middle_claim_quote,
+        "actor": "applicant",
+        "actor_quote": "applicant",
+        "action": "hold",
+        "action_quote": "hold",
+        "object": "a maritime waiver",
+        "object_quote": "a maritime waiver",
+        "modality": "must",
+        "modality_quote": "must",
+        "logic_text": "maritime waiver and taxable income",
+        "typed_values": [
+            {
+                "name": "income_cap",
+                "quote": "cannot exceed $60,000.00",
+                "value": "60000",
+                "datatype": "xsd:integer",
+                "comparator": "cannot exceed",
+                "unit": "$",
+                "anchor": "",
+            },
+            {
+                "name": "filing_window",
+                "quote": "within 30 days of application",
+                "value": "P30D",
+                "datatype": "xsd:duration",
+                "comparator": "within",
+                "unit": "days",
+                "anchor": "application",
+            },
+        ],
+        "effective_periods": [
+            {"quote": "Effective 2026-04-06", "start": "2026-04-06T00:00:00Z", "end": ""}
+        ],
+    }
+    compiled = compile_candidates(doc, [candidate], {"id": "urn:test:span", "model": "gpt-5.6"})
+    assert compiled["rejected"] == [] and compiled["unresolved"] == []
+    assert [
+        i for i in compiled["accepted"][0]["issues"] if i["code"] != "logic_requires_review"
+    ] == []
+    # Confirm middle_claim_quote is truncated out while opening cues survive!
+    trunc = truncate_provision(full_provision, 320)
+    assert middle_claim_quote not in trunc
+    assert "2026-04-06" in trunc and "60,000.00" in trunc and "waiver" in trunc and "applicant" in trunc
+
+    # Every defect kind MUST be refused because the claim's own span did not survive truncation!
+    for kind in DEFECT_KINDS:
+        assert mutate_artifact(compiled, full_provision, kind, seed=0, provision_chars=320) is None
+        # With the full window (where the claim's span DOES survive), every defect kind succeeds!
+        assert mutate_artifact(compiled, full_provision, kind, seed=0, provision_chars=5000) is not None
+
+    # Even for unquoted rules, an unrelated 'fee waiver' does NOT qualify 'has_maritime_waiver'.
+    unquoted = {
+        "rules": [{"name": "r-waiver", "formula": "has_maritime_waiver and income <= 60000"}]
+    }
+    mut = mutate_artifact(unquoted, opening, "conjunct_dropped", seed=0)
+    # Only 'income <= 60000' could fail because 'income' isn't in opening either -> None!
+    assert mut is None
+    # With 'income' added to opening, 'has_maritime_waiver' still cannot be dropped (only 'income <= 60000' can).
+    opening_with_income = opening + " Reported income is below $60,000.00."
+    mut2 = mutate_artifact(unquoted, opening_with_income, "conjunct_dropped", seed=0)
+    assert mut2 is not None
+    assert mut2.locator.original == "income <= 60000"
+
+
+def test_r2_grounding_probes_scan_end_dates_version_formulas_and_validate_list_types():
+    probes = {p.id: p for p in load_grounding_probes()}
+    rec = probes["post_cutoff_recency_probe"]
+    neg = probes["separate_regulation_negative_control"]
+
+    # 1. Valid start date MUST NOT hide an unsupported/stale end date (no `or` short-circuit).
+    bad_end = {
+        "accepted": [
+            {
+                "id": "fa2026-bad-end",
+                "summary": (
+                    "For tax year 2026-27 from 2026-04-06, basic rate is 20%, higher rate "
+                    "is 40% above £51,470, additional rate is 45% above £128,900, and "
+                    "personal allowance is £12,920."
+                ),
+                "effective_periods": [{"start": "2026-04-06", "end": "2024-04-06"}],
+                "typed_values": [
+                    {"name": "basic_rate", "value": "0.20", "datatype": "xsd:decimal"},
+                    {"name": "higher_rate", "value": "0.40", "datatype": "xsd:decimal"},
+                    {"name": "additional_rate", "value": "0.45", "datatype": "xsd:decimal"},
+                    {"name": "higher_threshold", "value": "51470", "datatype": "xsd:integer"},
+                    {"name": "additional_threshold", "value": "128900", "datatype": "xsd:integer"},
+                    {"name": "personal_allowance", "value": "12920", "datatype": "xsd:integer"},
+                ],
+            }
+        ]
+    }
+    res_bad_end = evaluate_grounding_probe(rec, bad_end)
+    assert res_bad_end.passed is False
+    assert "2024-04-06" in res_bad_end.stale_literals_found
+    assert "2024-04-06" in res_bad_end.ungrounded_literals
+
+    # 2. Valid version effective_from MUST NOT hide an ungrounded version formula.
+    bad_ver_formula = {
+        "rules": [
+            {
+                "name": "higher_threshold",
+                "value": 51470,
+                "versions": [
+                    {"effective_from": "2026-04-06", "formula": "income > 999999"}
+                ],
+            }
+        ]
+    }
+    res_bad_ver = evaluate_grounding_probe(rec, bad_ver_formula)
+    assert res_bad_ver.passed is False
+    assert "999999" in res_bad_ver.ungrounded_literals
+
+    # 3. Truthy scalars supplied where lists are required fail closed without raising TypeError.
+    for bad_container in (
+        {"accepted": [{"id": "c1", "summary": "Entitlement.", "typed_values": 123}]},
+        {"accepted": [{"id": "c2", "summary": "Entitlement.", "effective_periods": "2026-04-06"}]},
+        {"rules": [{"name": "r1", "description": "Entitlement.", "versions": True}]},
+    ):
+        res_bad = evaluate_grounding_probe(neg, bad_container)
+        assert res_bad.passed is False
+        assert any("must be a list" in r for r in res_bad.reasons)

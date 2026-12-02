@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
+import hashlib
 import json
 import math
 import re
@@ -142,6 +143,8 @@ class JudgeTransportRequest:
     provision_window: str
     schema: dict[str, Any]
     max_tokens: int
+    artifact_json: str = ""
+    artifact_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -165,6 +168,7 @@ class JudgeCall:
     error: JudgeError | None = None
     raw_text: str | None = None
     provision_window: str = ""
+    artifact_sha256: str = ""
     escalation_error: JudgeError | None = None
     coerced_verdict: bool = False
     attempts: tuple[JudgeCall, ...] = ()
@@ -253,6 +257,66 @@ def extract_json_object(
     return parsed, None
 
 
+_SUPPORTED_SCHEMA_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "$schema",
+        "$id",
+        "title",
+        "description",
+        "type",
+        "enum",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "required",
+        "properties",
+        "additionalProperties",
+        "items",
+        "minItems",
+        "maxItems",
+    }
+)
+
+
+def _finite_number(value: Any) -> float | None:
+    """Convert a JSON int/float (excluding bool) to a finite float without OverflowError."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        numeric = float(value)
+    except OverflowError:
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _unsupported_schema_keywords(schema: Any, path: str = "$") -> list[str]:
+    """Return errors for schema structures or keywords this stdlib validator cannot enforce."""
+    if not isinstance(schema, dict):
+        return [f"{path}: schema must be a JSON object"]
+    errors: list[str] = []
+    unsupported = sorted(set(schema) - _SUPPORTED_SCHEMA_KEYWORDS)
+    if unsupported:
+        errors.append(f"{path}: unsupported JSON Schema keyword(s) {unsupported}")
+    props = schema.get("properties")
+    if props is not None:
+        if not isinstance(props, dict):
+            errors.append(f"{path}.properties must be an object")
+        else:
+            for key, sub in props.items():
+                errors.extend(_unsupported_schema_keywords(sub, f"{path}.properties.{key}"))
+    add_props = schema.get("additionalProperties")
+    if add_props is not None and not isinstance(add_props, bool):
+        if isinstance(add_props, dict):
+            errors.extend(_unsupported_schema_keywords(add_props, f"{path}.additionalProperties"))
+        else:
+            errors.append(f"{path}.additionalProperties must be a boolean or schema object")
+    items = schema.get("items")
+    if items is not None:
+        errors.extend(_unsupported_schema_keywords(items, f"{path}.items"))
+    return errors
+
+
 def _matches_schema_type(value: Any, expected: str) -> bool:
     if expected == "object":
         return isinstance(value, dict)
@@ -267,12 +331,8 @@ def _matches_schema_type(value: Any, expected: str) -> bool:
     if expected == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected == "number":
-        return (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(float(value))
-        )
-    return True
+        return _finite_number(value) is not None
+    return False
 
 
 def _validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
@@ -294,8 +354,11 @@ def _validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> lis
 
     if isinstance(value, str):
         min_len = schema.get("minLength")
+        max_len = schema.get("maxLength")
         if isinstance(min_len, int) and not isinstance(min_len, bool) and len(value) < min_len:
             errors.append(f"{path}: string length {len(value)} < minLength {min_len}")
+        if isinstance(max_len, int) and not isinstance(max_len, bool) and len(value) > max_len:
+            errors.append(f"{path}: string length {len(value)} > maxLength {max_len}")
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         minimum = schema.get("minimum")
@@ -303,13 +366,13 @@ def _validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> lis
         if (
             isinstance(minimum, (int, float))
             and not isinstance(minimum, bool)
-            and float(value) < float(minimum)
+            and value < minimum
         ):
             errors.append(f"{path}: value {value} < minimum {minimum}")
         if (
             isinstance(maximum, (int, float))
             and not isinstance(maximum, bool)
-            and float(value) > float(maximum)
+            and value > maximum
         ):
             errors.append(f"{path}: value {value} > maximum {maximum}")
 
@@ -324,10 +387,14 @@ def _validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> lis
             for key, subschema in props.items():
                 if key in value and isinstance(subschema, dict):
                     errors.extend(_validate_schema(value[key], subschema, f"{path}.{key}"))
-            if schema.get("additionalProperties") is False:
+            add_props = schema.get("additionalProperties")
+            if add_props is False:
                 extra = sorted(set(value) - set(props))
                 if extra:
                     errors.append(f"{path}: unexpected additional properties {extra}")
+            elif isinstance(add_props, dict):
+                for key in sorted(set(value) - set(props)):
+                    errors.extend(_validate_schema(value[key], add_props, f"{path}.{key}"))
 
     if isinstance(value, list):
         min_items = schema.get("minItems")
@@ -360,18 +427,9 @@ def coerce_pass_with_findings(payload: dict[str, Any]) -> tuple[dict[str, Any], 
 
 
 def _payload_confidence(payload: dict[str, Any] | None) -> float | None:
-    if not payload:
+    if not payload or "confidence" not in payload:
         return None
-    value = payload.get("confidence")
-    if isinstance(value, bool):
-        return None
-    try:
-        numeric = float(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
-    if numeric is None or not math.isfinite(numeric):
-        return None
-    return numeric
+    return _finite_number(payload.get("confidence"))
 
 
 class CrossFamilyJudgeHarness:
@@ -429,9 +487,28 @@ class CrossFamilyJudgeHarness:
         provision_text: str,
         user_prompt: str,
         schema: dict[str, Any],
+        artifact_json: str | None = None,
         escalate: bool = True,
     ) -> JudgeCall:
-        """Execute a fail-closed cross-family judge call."""
+        """Execute a fail-closed cross-family judge call.
+
+        When ``artifact_json`` is provided, its exact UTF-8 bytes are passed in
+        ``JudgeTransportRequest.artifact_json`` and its SHA-256 digest is bound
+        into ``JudgeCall.artifact_sha256`` so downstream scoring rows cannot be
+        attached to a different artifact on the same provision.
+        """
+        art_str = artifact_json if artifact_json is not None else ""
+        art_sha = (
+            hashlib.sha256(art_str.encode("utf-8")).hexdigest()
+            if artifact_json is not None
+            else ""
+        )
+        cfg_problem = self._config_problem()
+        window = (
+            truncate_provision(provision_text, self.provision_chars)
+            if cfg_problem is None
+            else ""
+        )
         cross_problem = check_cross_family(
             self.generator_model,
             self.judge_model,
@@ -444,9 +521,10 @@ class CrossFamilyJudgeHarness:
                 escalated=False,
                 tokens=TokenCounts(),
                 error=JudgeError(type="cross_family_guard", message=cross_problem),
+                provision_window=window,
+                artifact_sha256=art_sha,
             )
 
-        cfg_problem = self._config_problem()
         if cfg_problem is not None:
             return JudgeCall(
                 payload=None,
@@ -454,15 +532,30 @@ class CrossFamilyJudgeHarness:
                 escalated=False,
                 tokens=TokenCounts(),
                 error=JudgeError(type="config_error", message=cfg_problem),
+                provision_window=window,
+                artifact_sha256=art_sha,
             )
 
-        window = truncate_provision(provision_text, self.provision_chars)
+        schema_def_errors = _unsupported_schema_keywords(schema)
+        if schema_def_errors:
+            return JudgeCall(
+                payload=None,
+                model=self.judge_model,
+                escalated=False,
+                tokens=TokenCounts(),
+                error=JudgeError(type="config_error", message="; ".join(schema_def_errors)),
+                provision_window=window,
+                artifact_sha256=art_sha,
+            )
+
         first = self._one_call(
             model=self.judge_model,
             system=system,
             provision_window=window,
             user_prompt=user_prompt,
             schema=schema,
+            artifact_json=art_str,
+            artifact_sha256=art_sha,
         )
         first_attempt = deepcopy(first)
         # Never escalate or silently swap models on refusal or any other error.
@@ -502,6 +595,8 @@ class CrossFamilyJudgeHarness:
             provision_window=window,
             user_prompt=user_prompt,
             schema=schema,
+            artifact_json=art_str,
+            artifact_sha256=art_sha,
         )
         second_attempt = deepcopy(second)
         combined_tokens = first.tokens + second.tokens
@@ -517,6 +612,7 @@ class CrossFamilyJudgeHarness:
                     error=second.error,
                     raw_text=second.raw_text,
                     provision_window=window,
+                    artifact_sha256=art_sha,
                     escalation_error=second.error,
                     attempts=(first_attempt, second_attempt),
                 )
@@ -540,6 +636,8 @@ class CrossFamilyJudgeHarness:
         provision_window: str,
         user_prompt: str,
         schema: dict[str, Any],
+        artifact_json: str = "",
+        artifact_sha256: str = "",
     ) -> JudgeCall:
         request = JudgeTransportRequest(
             model=model,
@@ -548,6 +646,8 @@ class CrossFamilyJudgeHarness:
             provision_window=provision_window,
             schema=deepcopy(schema),
             max_tokens=self.max_tokens,
+            artifact_json=artifact_json,
+            artifact_sha256=artifact_sha256,
         )
         try:
             response = self.transport(request)
@@ -562,6 +662,19 @@ class CrossFamilyJudgeHarness:
                     message=f"{type(exc).__name__}: {exc}",
                 ),
                 provision_window=provision_window,
+                artifact_sha256=artifact_sha256,
+            )
+
+        def _err_call(err_type: str, msg: str, *, raw_text: str | None) -> JudgeCall:
+            return JudgeCall(
+                payload=None,
+                model=model,
+                escalated=False,
+                tokens=response.tokens,
+                error=JudgeError(type=err_type, message=msg),
+                raw_text=raw_text,
+                provision_window=provision_window,
+                artifact_sha256=artifact_sha256,
             )
 
         raw_stop = response.stop_reason
@@ -576,17 +689,10 @@ class CrossFamilyJudgeHarness:
                 if response.refusal_category
                 else ""
             )
-            return JudgeCall(
-                payload=None,
-                model=model,
-                escalated=False,
-                tokens=response.tokens,
-                error=JudgeError(
-                    type="refusal",
-                    message=f"judge model {model!r} declined the request{suffix}",
-                ),
+            return _err_call(
+                "refusal",
+                f"judge model {model!r} declined the request{suffix}",
                 raw_text=response.text or None,
-                provision_window=provision_window,
             )
 
         truncation = TRUNCATION_STOP_REASONS.get(normalized_stop or "")
@@ -603,123 +709,66 @@ class CrossFamilyJudgeHarness:
                     "judge reply stopped at the model context window "
                     f"({response.tokens.input} input tokens)"
                 )
-            return JudgeCall(
-                payload=None,
-                model=model,
-                escalated=False,
-                tokens=response.tokens,
-                error=JudgeError(type=truncation, message=message),
-                raw_text=response.text,
-                provision_window=provision_window,
-            )
+            return _err_call(truncation, message, raw_text=response.text)
 
         if normalized_stop not in SUCCESS_STOP_REASONS:
-            return JudgeCall(
-                payload=None,
-                model=model,
-                escalated=False,
-                tokens=response.tokens,
-                error=JudgeError(
-                    type="unexpected_stop_reason",
-                    message=f"judge reply ended with non-terminal stop_reason {raw_stop!r}",
-                ),
+            return _err_call(
+                "unexpected_stop_reason",
+                f"judge reply ended with non-terminal stop_reason {raw_stop!r}",
                 raw_text=response.text or None,
-                provision_window=provision_window,
             )
 
         payload, parse_error = extract_json_object(response.text)
         if payload is None:
-            return JudgeCall(
-                payload=None,
-                model=model,
-                escalated=False,
-                tokens=response.tokens,
-                error=JudgeError(
-                    type="parse_error",
-                    message=parse_error or "judge response was not a valid strict JSON object",
-                ),
+            return _err_call(
+                "parse_error",
+                parse_error or "judge response was not a valid strict JSON object",
                 raw_text=response.text,
-                provision_window=provision_window,
             )
 
         schema_errors = _validate_schema(payload, schema)
         if schema_errors:
-            return JudgeCall(
-                payload=None,
-                model=model,
-                escalated=False,
-                tokens=response.tokens,
-                error=JudgeError(
-                    type="schema_error",
-                    message="; ".join(schema_errors),
-                ),
-                raw_text=response.text,
-                provision_window=provision_window,
-            )
+            return _err_call("schema_error", "; ".join(schema_errors), raw_text=response.text)
 
-        # Even if a caller passes a minimal schema, validate core verdict fields
-        # when present so malformed verdicts/confidences/findings never pass.
-        if "verdict" in payload and payload["verdict"] not in {"pass", "flag"}:
-            return JudgeCall(
-                payload=None,
-                model=model,
-                escalated=False,
-                tokens=response.tokens,
-                error=JudgeError(
-                    type="schema_error",
-                    message=f"invalid judge verdict {payload['verdict']!r}; expected 'pass' or 'flag'",
-                ),
+        # Enforce one required core verdict contract at the harness boundary
+        # regardless of how minimal the caller's JSON Schema is.
+        verdict = payload.get("verdict")
+        if not isinstance(verdict, str) or verdict not in {"pass", "flag"}:
+            return _err_call(
+                "schema_error",
+                f"invalid or missing judge verdict {verdict!r}; expected 'pass' or 'flag'",
                 raw_text=response.text,
-                provision_window=provision_window,
             )
-        if "confidence" in payload:
-            conf = _payload_confidence(payload)
+        if "findings" not in payload or not isinstance(payload["findings"], list):
+            return _err_call(
+                "schema_error",
+                f"invalid or missing judge findings type {type(payload.get('findings')).__name__}; expected list",
+                raw_text=response.text,
+            )
+        has_confidence = "confidence" in payload and payload["confidence"] is not None
+        has_verdict_score = "verdict_score" in payload and payload["verdict_score"] is not None
+        if not has_confidence and not has_verdict_score:
+            return _err_call(
+                "schema_error",
+                "judge response must include a numeric 'confidence' or 'verdict_score' in [0, 1]",
+                raw_text=response.text,
+            )
+        if has_confidence:
+            conf = _finite_number(payload["confidence"])
             if conf is None or not (0.0 <= conf <= 1.0):
-                return JudgeCall(
-                    payload=None,
-                    model=model,
-                    escalated=False,
-                    tokens=response.tokens,
-                    error=JudgeError(
-                        type="schema_error",
-                        message=f"invalid judge confidence {payload['confidence']!r}; expected finite float in [0, 1]",
-                    ),
+                return _err_call(
+                    "schema_error",
+                    f"invalid judge confidence {payload['confidence']!r}; expected finite number in [0, 1]",
                     raw_text=response.text,
-                    provision_window=provision_window,
                 )
-        if "verdict_score" in payload:
-            raw_vs = payload["verdict_score"]
-            if (
-                isinstance(raw_vs, bool)
-                or not isinstance(raw_vs, (int, float))
-                or not math.isfinite(float(raw_vs))
-                or not (0.0 <= float(raw_vs) <= 1.0)
-            ):
-                return JudgeCall(
-                    payload=None,
-                    model=model,
-                    escalated=False,
-                    tokens=response.tokens,
-                    error=JudgeError(
-                        type="schema_error",
-                        message=f"invalid judge verdict_score {raw_vs!r}; expected finite float in [0, 1]",
-                    ),
+        if has_verdict_score:
+            vs = _finite_number(payload["verdict_score"])
+            if vs is None or not (0.0 <= vs <= 1.0):
+                return _err_call(
+                    "schema_error",
+                    f"invalid judge verdict_score {payload['verdict_score']!r}; expected finite number in [0, 1]",
                     raw_text=response.text,
-                    provision_window=provision_window,
                 )
-        if "findings" in payload and not isinstance(payload["findings"], list):
-            return JudgeCall(
-                payload=None,
-                model=model,
-                escalated=False,
-                tokens=response.tokens,
-                error=JudgeError(
-                    type="schema_error",
-                    message=f"invalid judge findings type {type(payload['findings']).__name__}; expected list",
-                ),
-                raw_text=response.text,
-                provision_window=provision_window,
-            )
 
         normalized, coerced = coerce_pass_with_findings(payload)
         return JudgeCall(
@@ -729,5 +778,6 @@ class CrossFamilyJudgeHarness:
             tokens=response.tokens,
             raw_text=response.text,
             provision_window=provision_window,
+            artifact_sha256=artifact_sha256,
             coerced_verdict=coerced,
         )

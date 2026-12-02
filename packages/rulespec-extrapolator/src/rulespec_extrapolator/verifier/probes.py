@@ -318,6 +318,32 @@ def _collect_extracted_surfaces(
                 role_values.setdefault(role_key, set()).update(extracted_decs)
         return found_any
 
+    def _require_optional_list(
+        container: dict[str, Any],
+        key: str,
+        path: str,
+    ) -> list[Any]:
+        if key not in container or container[key] is None:
+            return []
+        value = container[key]
+        if not isinstance(value, list):
+            malformed.append(f"{path}.{key} must be a list, got {type(value).__name__}")
+            return []
+        return value
+
+    def _scan_optional_str_field(
+        container: dict[str, Any],
+        key: str,
+        path: str,
+    ) -> bool:
+        val = container.get(key)
+        if val is None or val == "":
+            return False
+        if not isinstance(val, str):
+            malformed.append(f"{path}.{key} must be a string, got {type(val).__name__}")
+            return False
+        return _scan_text(val)
+
     valid_claims = 0
     claim_collection: str | None = None
     if isinstance(artifact.get("accepted"), list):
@@ -330,14 +356,17 @@ def _collect_extracted_surfaces(
             if not isinstance(claim, dict):
                 malformed.append(f"{claim_collection}[{idx}] is not a claim object")
                 continue
+            claim_path = f"{claim_collection}[{idx}]"
             substantive = False
             for field in ("summary", "logic_text", "scope_text", "choice_text"):
-                if _scan_text(claim.get(field)):
+                if _scan_optional_str_field(claim, field, claim_path):
                     substantive = True
-            for tv_idx, tv in enumerate(claim.get("typed_values", []) or []):
+            for tv_idx, tv in enumerate(
+                _require_optional_list(claim, "typed_values", claim_path)
+            ):
                 if not isinstance(tv, dict):
                     malformed.append(
-                        f"{claim_collection}[{idx}].typed_values[{tv_idx}] is not an object"
+                        f"{claim_path}.typed_values[{tv_idx}] is not an object"
                     )
                     continue
                 if _scan_typed_scalar(
@@ -347,19 +376,24 @@ def _collect_extracted_surfaces(
                     monetary_hint=_unit_is_monetary(tv.get("unit")),
                 ):
                     substantive = True
-            for ep_idx, ep in enumerate(claim.get("effective_periods", []) or []):
+            for ep_idx, ep in enumerate(
+                _require_optional_list(claim, "effective_periods", claim_path)
+            ):
                 if not isinstance(ep, dict):
                     malformed.append(
-                        f"{claim_collection}[{idx}].effective_periods[{ep_idx}] is not an object"
+                        f"{claim_path}.effective_periods[{ep_idx}] is not an object"
                     )
                     continue
-                if _scan_text(ep.get("start")) or _scan_text(ep.get("end")):
+                ep_path = f"{claim_path}.effective_periods[{ep_idx}]"
+                start_found = _scan_optional_str_field(ep, "start", ep_path)
+                end_found = _scan_optional_str_field(ep, "end", ep_path)
+                if start_found or end_found:
                     substantive = True
             if substantive:
                 valid_claims += 1
             else:
                 malformed.append(
-                    f"{claim_collection}[{idx}] contains no substantive extracted fields"
+                    f"{claim_path} contains no substantive extracted fields"
                 )
         return (
             valid_claims,
@@ -378,11 +412,12 @@ def _collect_extracted_surfaces(
             if not isinstance(rule, dict):
                 malformed.append(f"rules[{idx}] is not a rule object")
                 continue
+            rule_path = f"rules[{idx}]"
             substantive = False
             rule_name = rule.get("name") or rule.get("id")
             unit = rule.get("unit")
             for field in ("formula", "description", "summary"):
-                if _scan_text(rule.get(field)):
+                if _scan_optional_str_field(rule, field, rule_path):
                     substantive = True
             if _scan_typed_scalar(
                 rule.get("value"),
@@ -391,23 +426,27 @@ def _collect_extracted_surfaces(
                 monetary_hint=_unit_is_monetary(unit),
             ):
                 substantive = True
-            for v_idx, version in enumerate(rule.get("versions", []) or []):
+            for v_idx, version in enumerate(
+                _require_optional_list(rule, "versions", rule_path)
+            ):
                 if not isinstance(version, dict):
-                    malformed.append(f"rules[{idx}].versions[{v_idx}] is not an object")
+                    malformed.append(f"{rule_path}.versions[{v_idx}] is not an object")
                     continue
-                if _scan_text(version.get("effective_from")) or _scan_text(version.get("formula")):
-                    substantive = True
-                if _scan_typed_scalar(
+                v_path = f"{rule_path}.versions[{v_idx}]"
+                eff_found = _scan_optional_str_field(version, "effective_from", v_path)
+                formula_found = _scan_optional_str_field(version, "formula", v_path)
+                val_found = _scan_typed_scalar(
                     version.get("value"),
                     role_name=rule_name,
                     unit=unit,
                     monetary_hint=_unit_is_monetary(unit),
-                ):
+                )
+                if eff_found or formula_found or val_found:
                     substantive = True
             if substantive:
                 valid_claims += 1
             else:
-                malformed.append(f"rules[{idx}] contains no substantive extracted fields")
+                malformed.append(f"{rule_path} contains no substantive extracted fields")
         return (
             valid_claims,
             malformed,
