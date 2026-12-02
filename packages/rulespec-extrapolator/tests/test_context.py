@@ -76,9 +76,8 @@ def test_context_limit_is_recorded_without_claiming_complete_context():
                8: 7, 9: 7, 10: 5, 11: 5}),
 ])
 def test_saved_cfr_lists_keep_siblings_and_roman_children(sample, expected):
-    root = Path(__file__).resolve().parents[3]
-    doc = json.loads((root / 'examples/document_understanding/composed-extraction-experiment' /
-                      (sample + '.json')).read_text())
+    fixtures = Path(__file__).resolve().parent / 'fixtures/composed-extraction'
+    doc = json.loads((fixtures / (sample + '.json')).read_text())
     passages = source_passages(doc)
     assert ''.join(doc['text'][p['start']:p['end']] for p in passages) == doc['text']
     for child, parent in expected.items():
@@ -113,8 +112,8 @@ def test_top_level_i_and_section_reset_do_not_inherit_previous_number():
 
 
 def test_fitting_cfr_group_moves_to_next_window_without_extra_requests():
-    root = Path(__file__).resolve().parents[3]
-    doc = json.loads((root / 'examples/document_understanding/composed-extraction-experiment/baggage.json').read_text())
+    fixtures = Path(__file__).resolve().parent / 'fixtures/composed-extraction'
+    doc = json.loads((fixtures / 'baggage.json').read_text())
     windows = plan_windows(doc, 1900)
     assert [(w['start'], w['end']) for w in windows] == [(0, 1376), (1376, len(doc['text']))]
     tail = doc['text'][windows[1]['start']:windows[1]['end']]

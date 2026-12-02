@@ -55,7 +55,7 @@ def test_unicode_and_crlf_ranges_resolve_original_text_without_normalization():
 @pytest.mark.parametrize('sample,index', [('names', 7), ('leave', 0), ('leave', 3)])
 def test_saved_good_statements_survive_bad_optional_enrichment(sample, index):
     # Diagnostic selection of the same model's meanings, not a legacy runtime adapter.
-    saved = Path(__file__).resolve().parents[3] / 'examples/document_understanding/composed-extraction-experiment'
+    saved = Path(__file__).resolve().parent / 'fixtures/composed-extraction'
     doc = e._load(saved / f'{sample}.json')
     original = e._load(saved / f'runs/{sample}/all/output.json')['extractions'][index]
     attrs = {k: deepcopy(original['unit_attributes'][k]) for k in e.PROVIDER_FIELDS if k not in {'logic_quote', 'defines_term', 'term_refs', 'actor', 'actor_quote'}}

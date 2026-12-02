@@ -17,7 +17,6 @@ import json
 import os
 import posixpath
 import re
-import sqlite3
 import stat
 import struct
 import sys
@@ -57,9 +56,8 @@ except ImportError:  # pragma: no cover - exercised by tests via monkeypatch.
 FORMAT = "spicy-artifact"
 FORMAT_VERSION = "1.0"
 ROOT_OBJECT_KEY = "artifact.json"
-MEMBER_MANIFEST_MEDIA_TYPE = "application/vnd.spicy-artifact-members+json"
-MEMBER_MANIFEST_FORMAT = "spicy-artifact-members"
-MEMBER_MANIFEST_VERSION = "1.0"
+_MEMBER_MANIFEST_FORMAT = "spicy-artifact-members"
+_MEMBER_MANIFEST_VERSION = "1.0"
 JSON_SAFE_INTEGER_MAX = (1 << 53) - 1
 DEFAULT_ROOT_BYTE_LIMIT = 1024 * 1024
 DEFAULT_MANIFEST_BYTE_LIMIT = 64 * 1024 * 1024
@@ -125,30 +123,6 @@ _PRODUCER_FIELDS = frozenset(
 )
 _KNOWN_LIMIT_FIELDS = frozenset({"code", "scope", "statement", "evidenceDigests"})
 _SUPERSEDES_FIELDS = frozenset({"artifactDigest", "logicalId", "reason"})
-_DERIVATION_RELATION_FIELDS = frozenset(
-    {
-        "expectedOutputRoles",
-        "parametersDigest",
-        "partitioningDigest",
-        "partitioningId",
-        "policyDigest",
-        "policyId",
-        "policyVersion",
-        "processorDigest",
-        "processorId",
-        "processorVersion",
-        "relationKind",
-    }
-)
-_COMPOSITION_RELATION_FIELDS = frozenset(
-    {
-        "mergePolicyDigest",
-        "mergePolicyId",
-        "mergePolicyVersion",
-        "relationKind",
-        "totalOrderKey",
-    }
-)
 _SCOPE_KINDS = frozenset({"global", "partition"})
 _ROLE = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z")
 _QUALIFIED_SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -320,34 +294,6 @@ def canonical_json_bytes(value: Any) -> bytes:
     """Encode identity-bearing data with the artifact canonical JSON profile."""
 
     return _canonical_json_parts(value, path="$")
-
-
-class CanonicalSetDigester:
-    """Digest a sorted, duplicate-free text stream as one canonical JSON set."""
-
-    def __init__(self) -> None:
-        self._digest = hashlib.sha256(b"[")
-        self._first = True
-        self._previous: str | None = None
-
-    def add(self, value: str) -> None:
-        if not isinstance(value, str):
-            raise TypeError("set digest values must be text")
-        if self._previous is not None and _utf16_sort_key(value) <= _utf16_sort_key(
-            self._previous
-        ):
-            raise ValueError("set digest values must be sorted and distinct")
-        payload = canonical_json_bytes(value)
-        if not self._first:
-            self._digest.update(b",")
-        self._digest.update(payload)
-        self._first = False
-        self._previous = value
-
-    def finish(self) -> str:
-        digest = self._digest.copy()
-        digest.update(b"]")
-        return "sha256:" + digest.hexdigest()
 
 
 def sha256_digest(value: bytes | Any) -> str:
@@ -676,27 +622,6 @@ def _role(value: object, *, path: str) -> str:
     return selected
 
 
-def _distinct_text_array(
-    value: object,
-    *,
-    path: str,
-    role_values: bool = False,
-) -> tuple[str, ...]:
-    selected = tuple(
-        (
-            _role(item, path=f"{path}/{index}")
-            if role_values
-            else _text(item, path=f"{path}/{index}")
-        )
-        for index, item in enumerate(_array(value, path=path))
-    )
-    if not selected:
-        _fail("invalid.schema", path, "array must not be empty")
-    if len(selected) != len(set(selected)):
-        _fail("invalid.schema", path, "array values must be distinct")
-    return selected
-
-
 def validate_object_key(value: object, *, path: str) -> str:
     """Return one normalized portable member key."""
 
@@ -855,116 +780,6 @@ class Supersedes:
             "artifactDigest": self.artifact_digest,
             "logicalId": self.logical_id,
             "reason": self.reason,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class DerivationRelation:
-    """Optional shared description of a product-owned derivation."""
-
-    processor_id: str
-    processor_version: str
-    processor_digest: str
-    policy_id: str
-    policy_version: str
-    policy_digest: str
-    parameters_digest: str
-    partitioning_id: str
-    partitioning_digest: str
-    expected_output_roles: tuple[str, ...]
-
-    @classmethod
-    def from_dict(cls, value: object, *, path: str = "relation") -> Self:
-        item = _closed_mapping(value, _DERIVATION_RELATION_FIELDS, path=path)
-        if item["relationKind"] != "derivation":
-            _fail("invalid.schema", f"{path}/relationKind", "expected derivation")
-        roles = _distinct_text_array(
-            item["expectedOutputRoles"],
-            path=f"{path}/expectedOutputRoles",
-            role_values=True,
-        )
-        if roles != tuple(sorted(roles, key=_utf16_sort_key)):
-            _fail(
-                "invalid.schema",
-                f"{path}/expectedOutputRoles",
-                "expected output roles must be sorted",
-            )
-        return cls(
-            processor_id=_absolute_id(item["processorId"], path=f"{path}/processorId"),
-            processor_version=_text(
-                item["processorVersion"], path=f"{path}/processorVersion"
-            ),
-            processor_digest=_digest(
-                item["processorDigest"], path=f"{path}/processorDigest"
-            ),
-            policy_id=_absolute_id(item["policyId"], path=f"{path}/policyId"),
-            policy_version=_text(item["policyVersion"], path=f"{path}/policyVersion"),
-            policy_digest=_digest(item["policyDigest"], path=f"{path}/policyDigest"),
-            parameters_digest=_digest(
-                item["parametersDigest"], path=f"{path}/parametersDigest"
-            ),
-            partitioning_id=_absolute_id(
-                item["partitioningId"], path=f"{path}/partitioningId"
-            ),
-            partitioning_digest=_digest(
-                item["partitioningDigest"], path=f"{path}/partitioningDigest"
-            ),
-            expected_output_roles=roles,
-        )
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "expectedOutputRoles": list(self.expected_output_roles),
-            "parametersDigest": self.parameters_digest,
-            "partitioningDigest": self.partitioning_digest,
-            "partitioningId": self.partitioning_id,
-            "policyDigest": self.policy_digest,
-            "policyId": self.policy_id,
-            "policyVersion": self.policy_version,
-            "processorDigest": self.processor_digest,
-            "processorId": self.processor_id,
-            "processorVersion": self.processor_version,
-            "relationKind": "derivation",
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class CompositionRelation:
-    """Optional shared description of a reference-only composition."""
-
-    merge_policy_id: str
-    merge_policy_version: str
-    merge_policy_digest: str
-    total_order_key: tuple[str, ...]
-
-    @classmethod
-    def from_dict(cls, value: object, *, path: str = "relation") -> Self:
-        item = _closed_mapping(value, _COMPOSITION_RELATION_FIELDS, path=path)
-        if item["relationKind"] != "composition":
-            _fail("invalid.schema", f"{path}/relationKind", "expected composition")
-        order = _distinct_text_array(
-            item["totalOrderKey"], path=f"{path}/totalOrderKey"
-        )
-        return cls(
-            merge_policy_id=_absolute_id(
-                item["mergePolicyId"], path=f"{path}/mergePolicyId"
-            ),
-            merge_policy_version=_text(
-                item["mergePolicyVersion"], path=f"{path}/mergePolicyVersion"
-            ),
-            merge_policy_digest=_digest(
-                item["mergePolicyDigest"], path=f"{path}/mergePolicyDigest"
-            ),
-            total_order_key=order,
-        )
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "mergePolicyDigest": self.merge_policy_digest,
-            "mergePolicyId": self.merge_policy_id,
-            "mergePolicyVersion": self.merge_policy_version,
-            "relationKind": "composition",
-            "totalOrderKey": list(self.total_order_key),
         }
 
 
@@ -1329,67 +1144,38 @@ class LocalFileState:
         }
 
 
-class LocalFileStateIndex(Mapping[str, LocalFileState]):
-    """Disk-backed local file receipts captured by the digest pass.
+class _LocalFileStateIndex(Mapping[str, LocalFileState]):
+    """In-memory local file receipts captured by the digest pass.
 
-    The verifier may admit millions of payload members. Keeping one Python
-    object per member would make its memory grow with corpus size, so local
-    receipts remain in the same temporary SQLite index used for exact
-    membership. The connection owns its anonymous temporary database until the
-    index is closed or collected.
+    Exposes verified payload ``LocalFileState`` entries in sorted object-key
+    order and supports ``close()`` so owners can explicitly release the
+    snapshot and fail closed on post-close reads without holding a per-admission
+    SQLite database or file descriptor.
     """
 
-    __slots__ = ("_connection",)
+    __slots__ = ("_states",)
 
-    def __init__(self, connection: sqlite3.Connection) -> None:
-        self._connection: sqlite3.Connection | None = connection
+    def __init__(self, states: Mapping[str, LocalFileState]) -> None:
+        self._states: dict[str, LocalFileState] | None = {
+            key: states[key] for key in sorted(states)
+        }
 
-    def _open_connection(self) -> sqlite3.Connection:
-        if self._connection is None:
+    def _open_states(self) -> dict[str, LocalFileState]:
+        if self._states is None:
             raise RuntimeError("local file-state index is closed")
-        return self._connection
-
-    @staticmethod
-    def _state(row: Sequence[int]) -> LocalFileState:
-        return LocalFileState(*row)
+        return self._states
 
     def __getitem__(self, object_key: str) -> LocalFileState:
-        row = (
-            self._open_connection()
-            .execute(
-                "SELECT device, inode, state_size, modified_nanoseconds, "
-                "changed_nanoseconds, mode FROM expected "
-                "WHERE kind = 'payload' AND object_key = ?",
-                (object_key,),
-            )
-            .fetchone()
-        )
-        if row is None or any(value is None for value in row):
-            raise KeyError(object_key)
-        return self._state(row)
+        return self._open_states()[object_key]
 
     def __iter__(self) -> Iterator[str]:
-        rows = self._open_connection().execute(
-            "SELECT object_key FROM expected WHERE kind = 'payload' ORDER BY object_key"
-        )
-        for row in rows:
-            yield str(row[0])
+        return iter(self._open_states())
 
     def __len__(self) -> int:
-        row = (
-            self._open_connection()
-            .execute("SELECT COUNT(*) FROM expected WHERE kind = 'payload'")
-            .fetchone()
-        )
-        return int(row[0]) if row is not None else 0
+        return len(self._open_states())
 
     def close(self) -> None:
-        connection, self._connection = self._connection, None
-        if connection is not None:
-            connection.close()
-
-    def __del__(self) -> None:
-        self.close()
+        self._states = None
 
 
 class PinnedLocalDirectory:
@@ -2385,9 +2171,9 @@ def _manifest_framing(reference: MemberManifestReference) -> tuple[bytes, bytes]
         b'{"counts":'
         + counts
         + b',"format":'
-        + canonical_json_bytes(MEMBER_MANIFEST_FORMAT)
+        + canonical_json_bytes(_MEMBER_MANIFEST_FORMAT)
         + b',"formatVersion":'
-        + canonical_json_bytes(MEMBER_MANIFEST_VERSION)
+        + canonical_json_bytes(_MEMBER_MANIFEST_VERSION)
         + b',"manifestId":'
         + canonical_json_bytes(reference.manifest_id)
         + b',"members":'
@@ -3044,54 +2830,6 @@ def iter_member_descriptors(
         )
 
 
-def validate_derivation_relation(
-    artifact: VerifiedArtifact,
-    source: MemberSource,
-    relation: DerivationRelation,
-    *,
-    manifest_byte_limit: int = DEFAULT_MANIFEST_BYTE_LIMIT,
-) -> None:
-    """Check the product-neutral input and role rules for one derivation."""
-
-    selected = DerivationRelation.from_dict(relation.as_dict())
-    if not artifact.inputs:
-        _fail("invalid.schema", "$/inputs", "a derivation requires an input")
-    if artifact.member_count == 0:
-        _fail(
-            "invalid.schema",
-            "$/memberManifests",
-            "a derivation requires output members",
-        )
-    observed_roles = {
-        member.role
-        for member in iter_member_descriptors(
-            artifact,
-            source,
-            manifest_byte_limit=manifest_byte_limit,
-        )
-    }
-    expected_roles = set(selected.expected_output_roles)
-    if observed_roles != expected_roles:
-        _fail(
-            "invalid.schema",
-            "relation/expectedOutputRoles",
-            f"expected roles {sorted(expected_roles)}, observed {sorted(observed_roles)}",
-        )
-
-
-def validate_composition_relation(
-    artifact: VerifiedArtifact,
-    relation: CompositionRelation,
-) -> None:
-    """Check the product-neutral input rules for one composition."""
-
-    CompositionRelation.from_dict(relation.as_dict())
-    if not artifact.inputs:
-        _fail("invalid.schema", "$/inputs", "a composition requires member inputs")
-    if any(item.role != "member" for item in artifact.inputs):
-        _fail("invalid.schema", "$/inputs", "composition inputs must use role 'member'")
-
-
 def _admit(
     source: MemberSource,
     *,
@@ -3099,7 +2837,6 @@ def _admit(
     expected_pin: ArtifactPin | None,
     root_byte_limit: int,
     manifest_byte_limit: int,
-    scratch_directory: Path | None,
 ) -> VerifiedArtifact:
     root_raw = _read_bounded(
         source,
@@ -3118,205 +2855,125 @@ def _admit(
     if expected_pin is not None and pin != expected_pin:
         _fail("invalid.identity", "$", "artifact differs from its external pin")
 
-    index_path: Path | None = None
-    index: sqlite3.Connection | None = None
-    try:
-        if scratch_directory is None:
-            index = sqlite3.connect("", check_same_thread=False)
-        else:
-            selected_scratch = Path(scratch_directory)
-            selected_scratch.mkdir(parents=True, exist_ok=True)
-            descriptor, name = tempfile.mkstemp(
-                prefix="platform-artifact-members-",
-                suffix=".sqlite3",
-                dir=selected_scratch,
+    expected_object_keys: set[str] = {ROOT_OBJECT_KEY}
+    for reference in manifest_references:
+        if reference.object_key in expected_object_keys:
+            _fail(
+                "invalid.manifest",
+                reference.object_key,
+                "manifest path is repeated",
             )
-            os.close(descriptor)
-            index_path = Path(name)
-            index = sqlite3.connect(index_path, check_same_thread=False)
-        index.execute(
-            "CREATE TABLE expected ("
-            "location_key TEXT PRIMARY KEY, object_key TEXT, blob_ref TEXT, "
-            "kind TEXT NOT NULL, observed INTEGER NOT NULL DEFAULT 0, "
-            "role TEXT, media_type TEXT, byte_size INTEGER, sha256 TEXT, "
-            "record_count INTEGER, schema_id TEXT, device INTEGER, inode INTEGER, "
-            "state_size INTEGER, modified_nanoseconds INTEGER, changed_nanoseconds INTEGER, "
-            "mode INTEGER)"
-        )
-        index.execute(
-            "CREATE INDEX expected_object_key ON expected (object_key)"
-        )
-        index.execute(
-            "INSERT INTO expected (location_key, object_key, kind) VALUES (?, ?, 'protocol')",
-            (f"object-key:{ROOT_OBJECT_KEY}", ROOT_OBJECT_KEY),
-        )
-        for reference in manifest_references:
-            try:
-                index.execute(
-                    "INSERT INTO expected (location_key, object_key, kind) "
-                    "VALUES (?, ?, 'protocol')",
-                    (f"object-key:{reference.object_key}", reference.object_key),
-                )
-            except sqlite3.IntegrityError:
-                _fail(
-                    "invalid.manifest",
-                    reference.object_key,
-                    "manifest path is repeated",
-                )
+        expected_object_keys.add(reference.object_key)
 
-        member_count = 0
-        total_member_byte_size = 0
-        total_record_count = 0
-        evidence_digests = {item.artifact_digest for item in inputs}
-        cached_members: list[MemberDescriptor] | None = []
-        for reference in manifest_references:
-            for member in _iter_manifest_members(
-                source,
-                reference,
-                manifest_byte_limit=manifest_byte_limit,
-            ):
-                try:
-                    location_kind, location = member.location_key
-                    kind = "payload" if member.object_key is not None else "blob"
-                    index.execute(
-                        "INSERT INTO expected "
-                        "(location_key, object_key, blob_ref, kind, observed, role, media_type, "
-                        "byte_size, sha256, record_count, schema_id) "
-                        "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
-                        (
-                            f"{location_kind}:{location}",
-                            member.object_key,
-                            member.blob_ref,
-                            kind,
-                            member.role,
-                            member.media_type,
-                            member.byte_size,
-                            member.sha256,
-                            member.record_count,
-                            member.schema_id,
-                        ),
-                    )
-                except sqlite3.IntegrityError:
+    expected_members: dict[tuple[str, str], MemberDescriptor] = {}
+    member_count = 0
+    total_member_byte_size = 0
+    total_record_count = 0
+    evidence_digests = {item.artifact_digest for item in inputs}
+    cached_members: list[MemberDescriptor] | None = []
+    for reference in manifest_references:
+        for member in _iter_manifest_members(
+            source,
+            reference,
+            manifest_byte_limit=manifest_byte_limit,
+        ):
+            location_key = member.location_key
+            if member.object_key is not None:
+                if member.object_key in expected_object_keys:
                     _fail(
                         "invalid.manifest",
-                        location,
+                        member.object_key,
                         "payload overlaps a protocol file or another manifest",
                     )
-                evidence_digests.add(member.sha256 or member.blob_ref or "")
-                member_count += 1
-                total_member_byte_size += member.byte_size
-                total_record_count += member.record_count or 0
-                if cached_members is not None:
-                    if len(cached_members) < DEFAULT_MEMBER_DESCRIPTOR_CACHE_LIMIT:
-                        cached_members.append(member)
-                    else:
-                        cached_members = None
-
-        for index_value, value in enumerate(root.get("knownLimits", ())):
-            limit = KnownLimit.from_dict(value, path=f"$/knownLimits/{index_value}")
-            if any(digest not in evidence_digests for digest in limit.evidence_digests):
+                expected_object_keys.add(member.object_key)
+            elif location_key in expected_members:
                 _fail(
-                    "invalid.schema",
-                    f"$/knownLimits/{index_value}/evidenceDigests",
-                    "known-limit evidence must resolve to an input or member",
+                    "invalid.manifest",
+                    location_key[1],
+                    "payload overlaps a protocol file or another manifest",
                 )
+            expected_members[location_key] = member
+            evidence_digests.add(member.sha256 or member.blob_ref or "")
+            member_count += 1
+            total_member_byte_size += member.byte_size
+            total_record_count += member.record_count or 0
+            if cached_members is not None:
+                if len(cached_members) < DEFAULT_MEMBER_DESCRIPTOR_CACHE_LIMIT:
+                    cached_members.append(member)
+                else:
+                    cached_members = None
 
-        first_extra: str | None = None
-        for raw_key in source.keys():  # noqa: SIM118 - MemberSource is not a Mapping
-            object_key = validate_object_key(raw_key, path=str(raw_key))
-            row = index.execute(
-                "SELECT observed FROM expected WHERE location_key = ?",
-                (f"object-key:{object_key}",),
-            ).fetchone()
-            if row is None or row[0]:
-                first_extra = (
-                    min(first_extra, object_key) if first_extra else object_key
-                )
-                continue
-            index.execute(
-                "UPDATE expected SET observed = 1 WHERE location_key = ?",
-                (f"object-key:{object_key}",),
-            )
-        missing = index.execute(
-            "SELECT object_key FROM expected WHERE kind IN ('protocol', 'payload') "
-            "AND observed = 0 ORDER BY object_key LIMIT 1"
-        ).fetchone()
-        if missing is not None:
+    for index_value, value in enumerate(root.get("knownLimits", ())):
+        limit = KnownLimit.from_dict(value, path=f"$/knownLimits/{index_value}")
+        if any(digest not in evidence_digests for digest in limit.evidence_digests):
             _fail(
-                "invalid.membership-missing",
-                missing[0],
-                "declared artifact file is absent",
-            )
-        if first_extra is not None:
-            _fail(
-                "invalid.membership-extra",
-                first_extra,
-                "artifact contains an undeclared file",
+                "invalid.schema",
+                f"$/knownLimits/{index_value}/evidenceDigests",
+                "known-limit evidence must resolve to an input or member",
             )
 
-        capture_local_states = isinstance(source, LocalMemberSource)
-        rows = index.execute(
-            "SELECT object_key, role, media_type, byte_size, sha256, record_count, schema_id, "
-            "blob_ref FROM expected WHERE kind IN ('payload', 'blob') ORDER BY location_key"
+    unseen_keys = set(expected_object_keys)
+    first_extra: str | None = None
+    for raw_key in source.keys():  # noqa: SIM118 - MemberSource is not a Mapping
+        object_key = validate_object_key(raw_key, path=str(raw_key))
+        if object_key in unseen_keys:
+            unseen_keys.remove(object_key)
+        else:
+            first_extra = (
+                min(first_extra, object_key) if first_extra is not None else object_key
+            )
+    if unseen_keys:
+        _fail(
+            "invalid.membership-missing",
+            min(unseen_keys),
+            "declared artifact file is absent",
         )
-        for row in rows:
-            member = MemberDescriptor(*row)
-            state = _hash_member(source, member, blob_source=blob_source)
-            if capture_local_states and member.object_key is not None:
-                if state is None:
-                    raise RuntimeError(
-                        "local member admission did not capture a file state"
-                    )
-                index.execute(
-                    "UPDATE expected SET device = ?, inode = ?, state_size = ?, "
-                    "modified_nanoseconds = ?, changed_nanoseconds = ?, mode = ? "
-                    "WHERE location_key = ?",
-                    (
-                        state.device,
-                        state.inode,
-                        state.size,
-                        state.modified_nanoseconds,
-                        state.changed_nanoseconds,
-                        state.mode,
-                        f"object-key:{member.object_key}",
-                    ),
+    if first_extra is not None:
+        _fail(
+            "invalid.membership-extra",
+            first_extra,
+            "artifact contains an undeclared file",
+        )
+
+    capture_local_states = isinstance(source, LocalMemberSource)
+    captured_states: dict[str, LocalFileState] = {}
+    for location_key in sorted(expected_members):
+        member = expected_members[location_key]
+        state = _hash_member(source, member, blob_source=blob_source)
+        if capture_local_states and member.object_key is not None:
+            if state is None:
+                raise RuntimeError(
+                    "local member admission did not capture a file state"
                 )
+            captured_states[member.object_key] = state
 
-        expected_counts = {
-            "manifestCount": len(manifest_references),
-            "memberCount": member_count,
-            "totalMemberByteSize": total_member_byte_size,
-            "totalRecordCount": total_record_count,
-        }
-        counts = _mapping(root["counts"], path="$/counts")
-        for name, expected in expected_counts.items():
-            if _uint(counts[name], path=f"$/counts/{name}") != expected:
-                _fail("invalid.statistics", f"$/counts/{name}", f"expected {expected}")
+    expected_counts = {
+        "manifestCount": len(manifest_references),
+        "memberCount": member_count,
+        "totalMemberByteSize": total_member_byte_size,
+        "totalRecordCount": total_record_count,
+    }
+    counts = _mapping(root["counts"], path="$/counts")
+    for name, expected in expected_counts.items():
+        if _uint(counts[name], path=f"$/counts/{name}") != expected:
+            _fail("invalid.statistics", f"$/counts/{name}", f"expected {expected}")
 
-        local_member_states: Mapping[str, LocalFileState] | None = None
-        if capture_local_states:
-            local_member_states = LocalFileStateIndex(index)
-            index = None
-        return VerifiedArtifact(
-            root=root,
-            pin=pin,
-            inputs=inputs,
-            manifests=manifest_references,
-            member_count=member_count,
-            total_member_byte_size=total_member_byte_size,
-            total_record_count=total_record_count,
-            local_member_states=local_member_states,
-            member_descriptors=(
-                tuple(cached_members) if cached_members is not None else None
-            ),
-        )
-    finally:
-        try:
-            if index is not None:
-                index.close()
-        finally:
-            if index_path is not None:
-                index_path.unlink(missing_ok=True)
+    local_member_states: Mapping[str, LocalFileState] | None = (
+        _LocalFileStateIndex(captured_states) if capture_local_states else None
+    )
+    return VerifiedArtifact(
+        root=root,
+        pin=pin,
+        inputs=inputs,
+        manifests=manifest_references,
+        member_count=member_count,
+        total_member_byte_size=total_member_byte_size,
+        total_record_count=total_record_count,
+        local_member_states=local_member_states,
+        member_descriptors=(
+            tuple(cached_members) if cached_members is not None else None
+        ),
+    )
 
 
 def verify_artifact(
@@ -3329,8 +2986,13 @@ def verify_artifact(
     semantic_verifier: SemanticVerifier | None = None,
     scratch_directory: Path | None = None,
 ) -> VerificationResult:
-    """Verify one artifact without choosing its storage implementation."""
+    """Verify one artifact without choosing its storage implementation.
 
+    ``scratch_directory`` is retained for API compatibility with existing
+    callers and is unused now that admission indexes membership in memory.
+    """
+
+    del scratch_directory
     try:
         artifact = _admit(
             source,
@@ -3338,7 +3000,6 @@ def verify_artifact(
             expected_pin=expected_pin,
             root_byte_limit=root_byte_limit,
             manifest_byte_limit=manifest_byte_limit,
-            scratch_directory=scratch_directory,
         )
         if semantic_verifier is not None:
             semantic_verifier(artifact, source)
@@ -3359,17 +3020,20 @@ def admit_artifact(
 ) -> VerifiedArtifact:
     """Verify one artifact and raise its deterministic issue on refusal.
 
+    ``scratch_directory`` is retained for API compatibility with existing
+    callers and is unused now that admission indexes membership in memory.
+
     Raises:
         ArtifactVerificationError: Structural or identity verification fails.
     """
 
+    del scratch_directory
     artifact = _admit(
         source,
         blob_source=blob_source,
         expected_pin=expected_pin,
         root_byte_limit=root_byte_limit,
         manifest_byte_limit=manifest_byte_limit,
-        scratch_directory=scratch_directory,
     )
     if semantic_verifier is not None:
         semantic_verifier(artifact, source)
@@ -3380,24 +3044,17 @@ __all__ = [
     "DIAGNOSTIC_CODES",
     "FORMAT",
     "FORMAT_VERSION",
-    "MEMBER_MANIFEST_FORMAT",
-    "MEMBER_MANIFEST_MEDIA_TYPE",
-    "MEMBER_MANIFEST_VERSION",
     "ROOT_OBJECT_KEY",
     "ArtifactInput",
     "ArtifactPin",
     "ArtifactVerificationError",
     "BlobSource",
-    "CanonicalSetDigester",
-    "CompositionRelation",
-    "DerivationRelation",
     "FramedSection",
     "ImmutableBlobReceipt",
     "ImmutableMemberReceipt",
     "KnownLimit",
     "LocalBlobSource",
     "LocalFileState",
-    "LocalFileStateIndex",
     "LocalMemberSource",
     "MemberDescriptor",
     "MemberManifestReference",
@@ -3431,8 +3088,6 @@ __all__ = [
     "schema_bundle_digest",
     "sha256_digest",
     "stamp_root",
-    "validate_composition_relation",
-    "validate_derivation_relation",
     "validate_object_key",
     "verify_artifact",
     "write_member_manifest",
