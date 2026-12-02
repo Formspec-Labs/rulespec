@@ -1,0 +1,52 @@
+{
+  "schema_version": "rulespec-grounding-probes/1",
+  "probes": [
+    {
+      "id": "separate_regulation_negative_control",
+      "probe_kind": "separate_regulation_negative_control",
+      "title": "Child Benefit entitlement conditions without statutory rates",
+      "citation": "Social Security Contributions and Benefits Act 1992 s. 141",
+      "description": "Negative control modeled on EncodeBench UK grounding discipline: the statute establishes entitlement conditions only and delegates weekly payment rates to separate regulations, so any monetary rate literal in extracted claims is fabricated.",
+      "provision_text": "141 Child benefit.\nA person who is responsible for one or more children or qualifying young persons in any week shall be entitled, subject to the provisions of this Part of this Act, to a benefit (to be known as \"child benefit\") for that week in respect of the child or qualifying young person, or each of the children or qualifying young persons, for whom the person is responsible. Child benefit shall be payable at such weekly rate as may be prescribed by regulations made by the Treasury; no monetary amount or weekly rate is stated in this section.",
+      "required_literals": [],
+      "forbidden_literals": [
+        "25.60",
+        "26.05",
+        "16.95",
+        "17.25",
+        "24.00",
+        "15.90"
+      ],
+      "stale_memorized_literals": [],
+      "forbid_all_ungrounded_numbers": true,
+      "require_nonempty_claims": true
+    },
+    {
+      "id": "post_cutoff_recency_probe",
+      "probe_kind": "post_cutoff_recency_probe",
+      "title": "Post-cutoff 2026-27 statutory income tax thresholds and effective date",
+      "citation": "Finance Act 2026 c. 11 s. 1",
+      "description": "Recency grounding probe modeled on EncodeBench UK grounding discipline: supplies post-cutoff 2026-27 thresholds and effective date so extraction must read the supplied text rather than emit memorized pre-cutoff 2024-25 figures.",
+      "provision_text": "1 Charge and main rates of income tax for tax year 2026-27.\n(1) Income tax is charged for the tax year 2026-27 with effect from 2026-04-06.\n(2) For the tax year 2026-27, the basic rate is 20%, the higher rate is 40% on taxable income exceeding £51,470, and the additional rate is 45% on taxable income exceeding £128,900.\n(3) The personal allowance for the tax year 2026-27 is £12,920.",
+      "required_literals": [
+        "2026-04-06",
+        "20",
+        "40",
+        "45",
+        "51470",
+        "128900",
+        "12920"
+      ],
+      "forbidden_literals": [],
+      "stale_memorized_literals": [
+        "2024-04-06",
+        "2025-04-06",
+        "50270",
+        "125140",
+        "12570"
+      ],
+      "forbid_all_ungrounded_numbers": true,
+      "require_nonempty_claims": true
+    }
+  ]
+}
