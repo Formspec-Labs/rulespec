@@ -196,3 +196,75 @@ fn unknown_cascade_context_key_returns_malformed_test_case_across_raw_and_value_
         assert_eq!(err.iri_tag(), "rkaf:MalformedTestCase", "{label} tag mismatch");
     }
 }
+
+#[test]
+fn null_and_wrong_type_effective_period_references_fail_closed_across_raw_and_value_apis() {
+    let null_ref_val = json!({
+        "@type": "rkaf:BehaviorTestCase",
+        "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
+        "rkaf:cascadeSeed": "sec-2015",
+        "rkaf:cascadeAsOf": "2026-06-01T00:00:00Z",
+        "cascadeContext": { "operation": "add-end" },
+        "rkaf:input": {
+            "@graph": [
+                {
+                    "@id": "sec-2015",
+                    "@type": "rkaf:Artifact",
+                    "rkaf:hasRegulatoryIdentifier": "urn:rkaf:us:usc:7:2015"
+                },
+                {
+                    "@id": "child-null-ref",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 U.S.C. § 2015(d)(2)(A)",
+                    "rkaf:derivedFromFragment": "sec-2015",
+                    "rkaf:hasEffectivePeriod": Value::Null
+                }
+            ]
+        }
+    });
+    let wrong_type_val = json!({
+        "@type": "rkaf:BehaviorTestCase",
+        "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
+        "rkaf:cascadeSeed": "sec-2015",
+        "rkaf:cascadeAsOf": "2026-06-01T00:00:00Z",
+        "cascadeContext": { "operation": "add-end" },
+        "rkaf:input": {
+            "@graph": [
+                {
+                    "@id": "sec-2015",
+                    "@type": "rkaf:Artifact",
+                    "rkaf:hasRegulatoryIdentifier": "urn:rkaf:us:usc:7:2015"
+                },
+                {
+                    "@id": "child-wrong-target",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 U.S.C. § 2015(d)(2)(A)",
+                    "rkaf:derivedFromFragment": "sec-2015",
+                    "rkaf:hasEffectivePeriod": "assertion-carrying-dates"
+                },
+                {
+                    "@id": "assertion-carrying-dates",
+                    "@type": "rkaf:Assertion",
+                    "rkaf:effectivePeriodStart": "2026-01-01T00:00:00Z",
+                    "rkaf:effectivePeriodEnd": "2026-12-31T23:59:59Z"
+                }
+            ]
+        }
+    });
+
+    for (label, fixture_val, expected_substr) in [
+        ("null_ref", &null_ref_val, "hasEffectivePeriod"),
+        ("wrong_target_type", &wrong_type_val, "rkaf:EffectivePeriod"),
+    ] {
+        let fixture_raw = serde_json::to_string(fixture_val).expect("serialize fixture");
+        let raw_err = Runtime::evaluate_json(&fixture_raw).unwrap_err();
+        let val_err = Runtime::evaluate(fixture_val).unwrap_err();
+        for (entry, err) in [("evaluate_json", raw_err), ("evaluate", val_err)] {
+            assert!(
+                matches!(err, RuntimeError::MalformedTestCase(ref m) if m.contains(expected_substr)),
+                "{label}/{entry}: expected MalformedTestCase containing {expected_substr:?}, got {err:?}"
+            );
+            assert_eq!(err.iri_tag(), "rkaf:MalformedTestCase", "{label}/{entry}");
+        }
+    }
+}

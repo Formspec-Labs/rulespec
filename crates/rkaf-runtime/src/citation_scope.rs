@@ -471,9 +471,11 @@ fn parsed_is_ancestor(anc: &ParsedCitation, desc: &ParsedCitation) -> bool {
 
 /// Return `true` iff `descendant` is strictly nested inside `ancestor`.
 ///
-/// Both arguments are parsed onto a shared citation key covering both display
-/// citations (`40 CFR 60`, `7 U.S.C. § 2015(d)`) and canonical regulatory URNs
-/// (`urn:rkaf:us:cfr:40:60.1`, `urn:rkaf:us:usc:7:2015:d`), preventing false
+/// Both arguments are parsed onto a shared citation key covering display
+/// citations (`40 CFR 60`, `7 U.S.C. § 2015(d)`), canonical regulatory URNs
+/// (`urn:rkaf:us:cfr:40:60.1`, section-level `urn:rkaf:us:usc:7:2015`), and
+/// the scoped-cascade U.S. Code subdivision input extension
+/// (`urn:rkaf:us:usc:7:2015:d`; `spec/rkaf-behavior.md` §2.7), preventing false
 /// prefix matches such as `7 USC 201` matching `7 USC 2015`.
 pub fn is_ancestor(ancestor: &str, descendant: &str) -> bool {
     let anc = parse_citation(ancestor);

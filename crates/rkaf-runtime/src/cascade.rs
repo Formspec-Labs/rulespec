@@ -387,7 +387,7 @@ fn is_active(
         return Ok(true);
     };
     let period_iri = match node.get("rkaf:hasEffectivePeriod") {
-        None | Some(Value::Null) => return Ok(true),
+        None => return Ok(true),
         Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
         Some(other) => {
             return Err(RuntimeError::MalformedTestCase(format!(
@@ -400,6 +400,11 @@ fn is_active(
             "node {node_id} declares rkaf:hasEffectivePeriod {period_iri:?} but no such EffectivePeriod node exists in the graph"
         )));
     };
+    if !crate::graph::has_type(period, "rkaf:EffectivePeriod") {
+        return Err(RuntimeError::MalformedTestCase(format!(
+            "node {node_id} declares rkaf:hasEffectivePeriod {period_iri:?} which is not typed rkaf:EffectivePeriod"
+        )));
+    }
     let parse_field = |field: &str, raw: &str| -> Result<DateTime<FixedOffset>, RuntimeError> {
         parse_rfc3339(raw).map_err(|e| {
             RuntimeError::MalformedTestCase(format!(
@@ -978,6 +983,71 @@ mod tests {
         assert_eq!(
             verdict.output["algorithm"],
             json!("rkaf:CascadeClosureScopedV1")
+        );
+    }
+
+    #[test]
+    fn null_and_wrong_type_effective_period_references_error_before_pruning() {
+        let as_of = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z").unwrap();
+        let scope = CascadeScope {
+            target_citation: "urn:rkaf:us:usc:7:2015",
+            operation: AmendmentOperation::AddEnd,
+        };
+
+        // 1. Explicit null rkaf:hasEffectivePeriod MUST yield MalformedTestCase.
+        let payload_null_ref = json!({
+            "@graph": [
+                {
+                    "@id": "sec-2015",
+                    "@type": "rkaf:Artifact",
+                    "rkaf:hasRegulatoryIdentifier": "urn:rkaf:us:usc:7:2015"
+                },
+                {
+                    "@id": "child-null-period",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 U.S.C. § 2015(d)(2)(A)",
+                    "rkaf:derivedFromFragment": "sec-2015",
+                    "rkaf:hasEffectivePeriod": Value::Null
+                }
+            ]
+        });
+        let graph_null = Graph::from_payload(&payload_null_ref).unwrap();
+        let err_null =
+            closure_with_scope("sec-2015", Some(&as_of), Some(scope), &graph_null).unwrap_err();
+        assert!(
+            matches!(err_null, RuntimeError::MalformedTestCase(ref m) if m.contains("hasEffectivePeriod")),
+            "expected MalformedTestCase for explicit null hasEffectivePeriod, got {err_null:?}"
+        );
+
+        // 2. Reference resolving to a non-EffectivePeriod node carrying date fields MUST yield MalformedTestCase.
+        let payload_wrong_type = json!({
+            "@graph": [
+                {
+                    "@id": "sec-2015",
+                    "@type": "rkaf:Artifact",
+                    "rkaf:hasRegulatoryIdentifier": "urn:rkaf:us:usc:7:2015"
+                },
+                {
+                    "@id": "child-wrong-period-type",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 U.S.C. § 2015(d)(2)(A)",
+                    "rkaf:derivedFromFragment": "sec-2015",
+                    "rkaf:hasEffectivePeriod": "not-an-effective-period"
+                },
+                {
+                    "@id": "not-an-effective-period",
+                    "@type": "rkaf:Assertion",
+                    "rkaf:effectivePeriodStart": "2026-01-01T00:00:00Z",
+                    "rkaf:effectivePeriodEnd": "2026-12-31T23:59:59Z"
+                }
+            ]
+        });
+        let graph_wrong = Graph::from_payload(&payload_wrong_type).unwrap();
+        let err_wrong =
+            closure_with_scope("sec-2015", Some(&as_of), Some(scope), &graph_wrong).unwrap_err();
+        assert!(
+            matches!(err_wrong, RuntimeError::MalformedTestCase(ref m) if m.contains("rkaf:EffectivePeriod")),
+            "expected MalformedTestCase for wrong-type EffectivePeriod target, got {err_wrong:?}"
         );
     }
 }

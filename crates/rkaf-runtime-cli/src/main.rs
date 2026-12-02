@@ -59,20 +59,75 @@ fn read_case(path: &Path) -> Result<Value, String> {
     admission::parse_test_case_bytes(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
+fn check_expected_runtime_error(
+    name: String,
+    err: RuntimeError,
+    expected_runtime_error: Option<&str>,
+) -> FixtureVerdict {
+    match expected_runtime_error {
+        Some(expected_err) => {
+            let actual_tag = err.iri_tag();
+            if actual_tag == expected_err {
+                FixtureVerdict {
+                    name,
+                    result: "pass".into(),
+                    diagnostic: Some(format!("expected runtime error matched: {err}")),
+                }
+            } else {
+                FixtureVerdict {
+                    name,
+                    result: "fail".into(),
+                    diagnostic: Some(format!(
+                        "expected runtime error {expected_err:?}, got {actual_tag:?}: {err}"
+                    )),
+                }
+            }
+        }
+        None => FixtureVerdict {
+            name,
+            result: "error".into(),
+            diagnostic: Some(format!("{err}")),
+        },
+    }
+}
+
 fn evaluate_one(path: &PathBuf) -> FixtureVerdict {
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("<unknown>")
         .to_owned();
-    let tc = match read_case(path) {
-        Ok(value) => value,
-        Err(diagnostic) => {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
             return FixtureVerdict {
                 name,
                 result: "error".into(),
-                diagnostic: Some(diagnostic),
-            }
+                diagnostic: Some(format!("read {}: {e}", path.display())),
+            };
+        }
+    };
+    let tc = match admission::parse_test_case_bytes(&bytes) {
+        Ok(value) => value,
+        // Preserve structured MalformedTestCase errors (e.g., invalid cascadeContext)
+        // so negative behavior fixtures declaring `rkaf:expectedRuntimeError` match
+        // identically across library and CLI paths.
+        Err(err @ RuntimeError::MalformedTestCase(_)) => {
+            let expected_runtime_error = admission::parse_json_value_bytes(&bytes)
+                .ok()
+                .and_then(|val| {
+                    val.get("rkaf:expectedRuntimeError")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            return check_expected_runtime_error(name, err, expected_runtime_error.as_deref());
+        }
+        Err(err) => {
+            return FixtureVerdict {
+                name,
+                result: "error".into(),
+                diagnostic: Some(format!("parse {}: {err}", path.display())),
+            };
         }
     };
     // Plan 7e.3 — a fixture MAY declare `rkaf:expectedRuntimeError` to assert
@@ -109,29 +164,7 @@ fn evaluate_one(path: &PathBuf) -> FixtureVerdict {
                 serde_json::to_string(&actual).unwrap_or_default()
             )),
         },
-        (Err(other), Some(expected_err)) => {
-            let actual_tag = other.iri_tag();
-            if actual_tag == expected_err {
-                FixtureVerdict {
-                    name,
-                    result: "pass".into(),
-                    diagnostic: Some(format!("expected runtime error matched: {other}")),
-                }
-            } else {
-                FixtureVerdict {
-                    name,
-                    result: "fail".into(),
-                    diagnostic: Some(format!(
-                        "expected runtime error {expected_err:?}, got {actual_tag:?}: {other}"
-                    )),
-                }
-            }
-        }
-        (Err(other), None) => FixtureVerdict {
-            name,
-            result: "error".into(),
-            diagnostic: Some(format!("{other}")),
-        },
+        (Err(other), expected) => check_expected_runtime_error(name, other, expected),
     }
 }
 
@@ -234,5 +267,58 @@ mod tests {
                 "case={label} expected {expected_substr:?} in {diag:?}"
             );
         }
+    }
+
+    #[test]
+    fn cli_matches_expected_runtime_error_for_malformed_cascade_context() {
+        let with_expected = br#"{
+            "@type": "rkaf:BehaviorTestCase",
+            "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
+            "rkaf:cascadeSeed": "A",
+            "cascadeContext": { "operation": "add-end", "unexpectedContextKey": true },
+            "rkaf:expectedRuntimeError": "rkaf:MalformedTestCase",
+            "rkaf:input": { "@graph": [{ "@id": "A", "@type": "rkaf:Assertion" }] }
+        }"#;
+        let path_match = write_temp("ctx-expected-match", with_expected);
+        let verdict_match = evaluate_one(&path_match);
+        let _ = std::fs::remove_file(&path_match);
+        assert_eq!(verdict_match.result, "pass", "verdict={verdict_match:?}");
+        assert!(
+            verdict_match
+                .diagnostic
+                .as_deref()
+                .unwrap_or("")
+                .contains("unexpectedContextKey"),
+            "diagnostic={:?}",
+            verdict_match.diagnostic
+        );
+
+        let wrong_expected = br#"{
+            "@type": "rkaf:BehaviorTestCase",
+            "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
+            "rkaf:cascadeSeed": "A",
+            "cascadeContext": { "operation": "add-end", "unexpectedContextKey": true },
+            "rkaf:expectedRuntimeError": "rkaf:MissingNode",
+            "rkaf:input": { "@graph": [{ "@id": "A", "@type": "rkaf:Assertion" }] }
+        }"#;
+        let path_mismatch = write_temp("ctx-expected-mismatch", wrong_expected);
+        let verdict_mismatch = evaluate_one(&path_mismatch);
+        let _ = std::fs::remove_file(&path_mismatch);
+        assert_eq!(
+            verdict_mismatch.result, "fail",
+            "verdict={verdict_mismatch:?}"
+        );
+
+        let without_expected = br#"{
+            "@type": "rkaf:BehaviorTestCase",
+            "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
+            "rkaf:cascadeSeed": "A",
+            "cascadeContext": { "operation": "add-end", "unexpectedContextKey": true },
+            "rkaf:input": { "@graph": [{ "@id": "A", "@type": "rkaf:Assertion" }] }
+        }"#;
+        let path_err = write_temp("ctx-no-expected", without_expected);
+        let verdict_err = evaluate_one(&path_err);
+        let _ = std::fs::remove_file(&path_err);
+        assert_eq!(verdict_err.result, "error", "verdict={verdict_err:?}");
     }
 }
