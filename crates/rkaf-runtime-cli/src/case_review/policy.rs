@@ -116,6 +116,8 @@ impl Policy {
         } else {
             &doc
         };
+        rkaf_runtime::admission::validate_graph_buffered_fields(payload, "$.policy")
+            .with_context(|| format!("Validate policy graph {}", path.display()))?;
         let nodes = payload["@graph"]
             .as_array()
             .context("Policy must contain an @graph array")?;
@@ -578,5 +580,63 @@ mod citation_tests {
             .unwrap()
             .exact_quote
             .is_none());
+    }
+
+    #[test]
+    fn policy_read_rejects_unknown_buffered_selector_fields_and_selection_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "rulespec-case-review-policy-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bad_policy_path = dir.join("bad-policy.jsonld");
+        fs::write(
+            &bad_policy_path,
+            r#"{
+                "@graph": [{
+                    "@id": "urn:sel:1",
+                    "@type": ["oa:TextQuoteSelector", "rkaf:Selector"],
+                    "oa:exact": "hello",
+                    "smuggledPolicySelectorKey": true
+                }]
+            }"#,
+        )
+        .unwrap();
+        let overrides = PolicyOverrides {
+            subject: None,
+            anchor: None,
+            consumer: None,
+            as_of: None,
+        };
+        let err = Policy::read(&bad_policy_path, None, &overrides)
+            .expect_err("unknown selector key must fail policy admission");
+        assert!(
+            format!("{err:#}").contains("smuggledPolicySelectorKey"),
+            "err={err:#}"
+        );
+
+        let good_policy_path = dir.join("good-policy.jsonld");
+        let fixture_raw =
+            include_str!("../../../../fixtures/behavior/point-in-time-filing-date.jsonld");
+        fs::write(&good_policy_path, fixture_raw).unwrap();
+        let bad_sel_path = dir.join("bad-selection.json");
+        fs::write(
+            &bad_sel_path,
+            format!(
+                r#"{{"subjectAssertion":"urn:a","evaluationAnchor":"rkaf:applicationSubmissionTime","evaluationConsumer":"urn:c","evaluatedAt":"2026-01-01T00:00:00Z","policySha256":"{}","unexpectedSelectionKnob":1}}"#,
+                sha256(fixture_raw.as_bytes())
+            ),
+        )
+        .unwrap();
+        let sel_err = Policy::read(&good_policy_path, Some(&bad_sel_path), &overrides)
+            .expect_err("unknown PolicySelection key must fail strict admission");
+        assert!(
+            format!("{sel_err:#}").contains("unexpectedSelectionKnob"),
+            "err={sel_err:#}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

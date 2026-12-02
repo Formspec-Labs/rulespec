@@ -148,3 +148,19 @@ fn offline_bundle_verifies_real_policy_fixture_and_catches_tampering() {
     );
     assert!(load_offline_bundle(&dup_bundle, &bundle.manifest_sha256).is_err());
 }
+
+#[test]
+fn real_position_selector_fixture_passes_strict_raw_admission() {
+    let pos_fixture_raw =
+        include_str!("../../../fixtures/sourcefragment-position-selector-positive.jsonld");
+    let pos_doc: Value = serde_json::from_str(pos_fixture_raw).expect("parse positive fixture");
+    let wrapped = json!({
+        "@type": "rkaf:BehaviorTestCase",
+        "rkaf:behaviorContract": "rkaf:CascadeClosureV1",
+        "rkaf:cascadeSeed": "urn:rkaf:fixture:sf-pos:fragment",
+        "rkaf:input": pos_doc
+    });
+    let wrapped_bytes = serde_json::to_vec(&wrapped).expect("serialize wrapped fixture");
+    parse_test_case_bytes(&wrapped_bytes)
+        .expect("schema-valid oa:TextPositionSelector with rkaf:coordinateSystem must pass");
+}
