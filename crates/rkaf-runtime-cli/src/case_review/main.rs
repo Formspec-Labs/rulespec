@@ -196,3 +196,106 @@ fn main() -> Result<()> {
         Command::Export { report, out } => save(read_json(&report)?, &out),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rkaf-case-review-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_json_round_trips_saved_report_and_excerpt_and_refuses_unknown_or_duplicate_fields()
+    -> Result<()> {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let policy = Policy::read(
+            &repo.join("fixtures/behavior/point-in-time-filing-date.jsonld"),
+            None,
+            &PolicyOverrides {
+                subject: None,
+                anchor: None,
+                consumer: None,
+                as_of: Some("2026-11-18T12:00:00Z"),
+            },
+        )?;
+        let mut report = compare(
+            &repo.join("examples/case-date/cases.csv"),
+            None,
+            None,
+            &policy,
+            Some(&policy),
+            case::CaseContext::default(),
+        )?;
+
+        let dir = unique_temp_dir("saved-json");
+        let out_dir = dir.join("out");
+        write_report(&mut report, &out_dir)?;
+
+        // 1. Saved report.json round-trips cleanly through read_json::<Report>.
+        let report_path = out_dir.join("report.json");
+        let loaded_report: Report = read_json(&report_path)?;
+        assert_eq!(loaded_report.rows.len(), report.rows.len());
+
+        // Malformed saved report with an unknown field fails closed.
+        let mut bad_report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report_path)?)?;
+        bad_report
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedReportField".into(), serde_json::json!(true));
+        let bad_report_path = dir.join("bad-report.json");
+        std::fs::write(&bad_report_path, serde_json::to_vec(&bad_report)?)?;
+        let err = read_json::<Report>(&bad_report_path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpectedReportField"),
+            "expected unknown-field refusal for saved report, got: {err:#}"
+        );
+
+        // 2. Saved CaseExcerpt round-trips cleanly through read_json::<case::CaseExcerpt>.
+        let row = case::select(&loaded_report, None, Some(1))?;
+        let excerpt = case::excerpt(&loaded_report, row);
+        let excerpt_path = dir.join("excerpt.json");
+        std::fs::write(&excerpt_path, serde_json::to_vec(&excerpt)?)?;
+        let loaded_excerpt: case::CaseExcerpt = read_json(&excerpt_path)?;
+        assert_eq!(loaded_excerpt.explanation, excerpt.explanation);
+
+        // Malformed saved excerpt with an unknown field and duplicate key both fail closed.
+        let mut bad_excerpt: serde_json::Value = serde_json::to_value(&excerpt)?;
+        bad_excerpt
+            .as_object_mut()
+            .unwrap()
+            .insert("rogueExcerptKey".into(), serde_json::json!("x"));
+        let bad_excerpt_path = dir.join("bad-excerpt.json");
+        std::fs::write(&bad_excerpt_path, serde_json::to_vec(&bad_excerpt)?)?;
+        let err = read_json::<case::CaseExcerpt>(&bad_excerpt_path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("rogueExcerptKey"),
+            "expected unknown-field refusal for saved excerpt, got: {err:#}"
+        );
+
+        let dup_excerpt_path = dir.join("dup-excerpt.json");
+        std::fs::write(
+            &dup_excerpt_path,
+            br#"{"version":1,"version":1}"#,
+        )?;
+        let dup_err = read_json::<case::CaseExcerpt>(&dup_excerpt_path).unwrap_err();
+        assert!(
+            format!("{dup_err:#}").contains("duplicate"),
+            "expected duplicate-key refusal for saved excerpt, got: {dup_err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

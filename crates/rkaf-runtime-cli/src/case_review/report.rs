@@ -760,4 +760,94 @@ mod tests {
         assert!(report.reconcile().is_err());
         Ok(())
     }
+
+    #[test]
+    fn compare_admits_explicit_column_map_and_refuses_unknown_or_duplicate_fields() -> Result<()> {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let policy = Policy::read(
+            &repo.join("fixtures/behavior/point-in-time-filing-date.jsonld"),
+            None,
+            &PolicyOverrides {
+                subject: None,
+                anchor: None,
+                consumer: None,
+                as_of: Some("2026-11-18T12:00:00Z"),
+            },
+        )?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rkaf-column-map-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+
+        // Valid explicit column map matching examples/case-date/cases.csv headers.
+        let good_map = dir.join("good-map.json");
+        fs::write(
+            &good_map,
+            br#"{
+                "case_id": "case_id",
+                "filing_date": "filing_date",
+                "verification_status": "verification_status",
+                "office": "office",
+                "recorded_rule": "recorded_rule",
+                "evidence_reference": "evidence_reference"
+            }"#,
+        )?;
+        let report = compare(
+            &repo.join("examples/case-date/cases.csv"),
+            Some(&good_map),
+            None,
+            &policy,
+            None,
+            CaseContext::default(),
+        )?;
+        assert!(!report.rows.is_empty());
+
+        // Unknown field in column map fails closed.
+        let unknown_map = dir.join("unknown-map.json");
+        fs::write(
+            &unknown_map,
+            br#"{"case_id":"case_id","extra_column":"oops"}"#,
+        )?;
+        let err = compare(
+            &repo.join("examples/case-date/cases.csv"),
+            Some(&unknown_map),
+            None,
+            &policy,
+            None,
+            CaseContext::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("extra_column"),
+            "expected unknown-field refusal for column map, got: {err:#}"
+        );
+
+        // Duplicate key in column map fails closed.
+        let dup_map = dir.join("dup-map.json");
+        fs::write(
+            &dup_map,
+            br#"{"case_id":"case_id","case_id":"other"}"#,
+        )?;
+        let dup_err = compare(
+            &repo.join("examples/case-date/cases.csv"),
+            Some(&dup_map),
+            None,
+            &policy,
+            None,
+            CaseContext::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{dup_err:#}").contains("duplicate"),
+            "expected duplicate-key refusal for column map, got: {dup_err:#}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

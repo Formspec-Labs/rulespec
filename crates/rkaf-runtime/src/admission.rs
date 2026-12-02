@@ -771,8 +771,16 @@ fn assemble_canonical_graph(
     let assembled = json!({ "@graph": nodes });
     let _ = Graph::from_payload(&assembled)?;
     let bytes = canonical_json_bytes(&assembled)?;
-    String::from_utf8(bytes)
-        .map_err(|err| RuntimeError::Parse(format!("canonical graph is not UTF-8: {err}")))
+    let artifact_json = String::from_utf8(bytes)
+        .map_err(|err| RuntimeError::Parse(format!("canonical graph is not UTF-8: {err}")))?;
+    // Ensure the assembled {"@graph":[...]} bytes satisfy the exact strict
+    // loader bounds (including serde_json's nesting limit) before returning.
+    validate_json(&artifact_json).map_err(|err| {
+        RuntimeError::Parse(format!(
+            "assembled offline bundle artifact fails strict admission: {err}"
+        ))
+    })?;
+    Ok(artifact_json)
 }
 
 /// Build a deterministic offline policy bundle from named JSON-LD sources.
@@ -1167,7 +1175,7 @@ mod tests {
                     pkg.lines().any(|line| line == target_name)
                         && target_ver
                             .as_deref()
-                            .is_none_or(|ver| pkg.lines().any(|line| line == ver))
+                            .map_or(true, |ver| pkg.lines().any(|line| line == ver))
                 })
                 .collect();
             assert_eq!(
@@ -1206,6 +1214,68 @@ mod tests {
         assert_eq!(verified.manifest().source_hashes.len(), 2);
         let graph = Graph::from_payload(verified.artifact()).unwrap();
         assert_eq!(graph.len(), 2);
+    }
+
+    #[test]
+    fn offline_bundle_enforces_assembled_loader_depth_bound_on_single_node_and_graph_sources() {
+        // serde_json allows 127 nested containers (128 decrements remaining_depth to 0).
+        // Assembling a single-node source wraps it in {"@graph": [ ... ]}, adding 2 containers.
+        let nested_array = |depth: usize| -> String {
+            format!("{}0{}", "[".repeat(depth), "]".repeat(depth))
+        };
+
+        // 1. Single-node source at depth 125 (1 object + 124 arrays) -> assembled depth 127 (accepted).
+        let mut single_ok = BTreeMap::new();
+        single_ok.insert(
+            "root".to_owned(),
+            format!(
+                r#"{{"@id":"urn:example:deep-ok","@type":"rkaf:Assertion","x":{}}}"#,
+                nested_array(124)
+            ),
+        );
+        let bundle_ok = build_offline_bundle("root", &single_ok).unwrap();
+        let raw_ok = String::from_utf8(canonical_json_bytes(&bundle_ok).unwrap()).unwrap();
+        let verified_ok = load_offline_bundle(&raw_ok, &bundle_ok.manifest_sha256).unwrap();
+        assert_eq!(Graph::from_payload(verified_ok.artifact()).unwrap().len(), 1);
+
+        // 2. Single-node source at depth 126 (1 object + 125 arrays) parses standalone,
+        //    but assembling {"@graph": [...]} pushes it to 128 containers -> refused at build time!
+        let mut single_too_deep = BTreeMap::new();
+        let single_deep_json = format!(
+            r#"{{"@id":"urn:example:deep-fail","@type":"rkaf:Assertion","x":{}}}"#,
+            nested_array(125)
+        );
+        assert!(validate_json(&single_deep_json).is_ok());
+        single_too_deep.insert("root".to_owned(), single_deep_json);
+        let err = build_offline_bundle("root", &single_too_deep).unwrap_err();
+        assert!(
+            err.to_string().contains("recursion limit")
+                || err.to_string().contains("strict admission"),
+            "unexpected error for near-limit single-node bundle: {err}"
+        );
+
+        // 3. @graph source at assembled depth 127 builds & loads cleanly; 128 fails at admission.
+        let mut graph_ok = BTreeMap::new();
+        graph_ok.insert(
+            "root".to_owned(),
+            format!(
+                r#"{{"@graph":[{{"@id":"urn:example:g-ok","@type":"rkaf:Assertion","x":{}}}]}}"#,
+                nested_array(124)
+            ),
+        );
+        let g_bundle = build_offline_bundle("root", &graph_ok).unwrap();
+        let g_raw = String::from_utf8(canonical_json_bytes(&g_bundle).unwrap()).unwrap();
+        assert!(load_offline_bundle(&g_raw, &g_bundle.manifest_sha256).is_ok());
+
+        let mut graph_too_deep = BTreeMap::new();
+        graph_too_deep.insert(
+            "root".to_owned(),
+            format!(
+                r#"{{"@graph":[{{"@id":"urn:example:g-fail","@type":"rkaf:Assertion","x":{}}}]}}"#,
+                nested_array(125)
+            ),
+        );
+        assert!(build_offline_bundle("root", &graph_too_deep).is_err());
     }
 
     #[test]
