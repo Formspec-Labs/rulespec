@@ -91,9 +91,9 @@ def test_audit_does_not_accept_formatting_alone_as_evidence():
 
 
 def test_saved_native_ppe_spans_use_the_same_original_evidence_parts():
-    root = Path(__file__).resolve().parents[3] / 'thoughts/experiments/2026-09-11-expanded-inventory'
-    document = e._load(root / 'sources/ecfr-29-1910-132.document.json')
-    receipt = e._load(root / 'comparison/ecfr-29-1910-132-B/source-evidence.json')
+    fixtures = Path(__file__).resolve().parent / 'fixtures/expanded-inventory'
+    document = e._load(fixtures / 'ecfr-29-1910-132.document.json')
+    receipt = e._load(fixtures / 'ecfr-29-1910-132-source-evidence.json')
     affected = [row for row in receipt.values() if row['ordinary_audit_would_refuse']]
     assert affected
     for row in affected:

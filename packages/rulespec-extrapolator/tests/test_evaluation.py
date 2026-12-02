@@ -22,9 +22,9 @@ EVALUATION = Path(__file__).resolve().parents[1] / "evaluation"
 
 
 def test_saved_provider_coverage_alias_errors_stay_needs_review():
-    root = Path(__file__).resolve().parents[3] / 'thoughts/experiments/2026-09-11-qualification-links'
-    case = next(c for c in json.loads((root / 'cases.json').read_text()) if c['id'] == 'equipment')
-    saved = json.loads((root / 'comparison/equipment-B/assessment.json').read_text())
+    fixtures = Path(__file__).resolve().parent / 'fixtures/qualification-links'
+    case = json.loads((fixtures / 'equipment-case.json').read_text())
+    saved = json.loads((fixtures / 'equipment-B-assessment.json').read_text())
     report = evaluate(case['book'], case['labels'], saved['judgments'])
     expected = {case['labels']['expected_units'][i]['id'] for i in (6, 7, 8)}
     assert report['status'] == 'needs_review'

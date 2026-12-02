@@ -158,8 +158,7 @@ def test_incoming_context_budget_and_uncaptured_owner_are_explicit():
 
 
 def test_saved_iep_writing_rule_now_has_incoming_navigation():
-    root = Path(__file__).resolve().parents[3]
-    path = root / 'thoughts/experiments/2026-09-12-extractor-confidence/decoded/iep-1.json'
+    path = Path(__file__).resolve().parent / 'fixtures/extractor-confidence/iep-1.json'
     current = json.loads(path.read_text())['book']
     before = deepcopy(current)
     scan = scan_references(current['document'])
