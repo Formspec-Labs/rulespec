@@ -109,6 +109,16 @@ fn cascade_all_edge_predicates() {
     assert_passes("cascade-closure-all-edge-predicates");
 }
 
+#[test]
+fn cascade_additive_prunes_descendants() {
+    assert_passes("cascade-closure-additive-prunes-descendants");
+}
+
+#[test]
+fn cascade_modifying_propagates_descendants() {
+    assert_passes("cascade-closure-modifying-propagates-descendants");
+}
+
 // ─── UsageEligibility reducer ──────────────────────────────────────────
 
 #[test]

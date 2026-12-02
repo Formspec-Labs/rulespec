@@ -19,6 +19,7 @@
 pub mod admission;
 pub mod bridge;
 pub mod cascade;
+pub mod citation_scope;
 pub mod concept;
 pub mod consumer;
 pub mod errors;
@@ -34,6 +35,12 @@ pub mod verdict;
 pub use admission::{
     load_offline_bundle, parse_json, parse_test_case, runtime_identity, validate_json,
     verify_offline_bundle, RuntimeIdentity, VerifiedBundle,
+};
+#[doc(inline)]
+pub use cascade::CascadeScope;
+#[doc(inline)]
+pub use citation_scope::{
+    is_ancestor, normalize_citation, op_affects_citation, AmendmentOperation,
 };
 pub use errors::RuntimeError;
 pub use graph::Graph;

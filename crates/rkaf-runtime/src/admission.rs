@@ -351,6 +351,14 @@ struct ResolutionContextEnvelope {
 }
 
 #[derive(Debug, Deserialize)]
+struct CascadeContextEnvelope {
+    #[serde(rename = "operation")]
+    _operation: Option<Value>,
+    #[serde(rename = "targetCitation")]
+    _target_citation: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
 struct BehaviorTestCaseEnvelope {
     #[serde(rename = "@context")]
     _context: Option<Value>,
@@ -392,6 +400,8 @@ struct BehaviorTestCaseEnvelope {
     _contract_rule_number: Option<Value>,
     #[serde(rename = "resolutionContext")]
     _resolution_context: Option<ResolutionContextEnvelope>,
+    #[serde(rename = "cascadeContext")]
+    _cascade_context: Option<CascadeContextEnvelope>,
 }
 
 /// Internally tagged selector wire type whose buffered deserialization requires

@@ -1,0 +1,361 @@
+//! Citation normalization and additive-vs-modifying cascade scope pruning.
+//!
+//! Legislative and regulatory citations nest hierarchically: `7 USC 2015`
+//! contains `7 USC 2015(d)(2)(A)`, and `7 CFR 273` contains `7 CFR 273.3`.
+//! Treating every prefix match as an impacted dependency fans a single
+//! additive edit on a parent section out to every existing child rule.
+//!
+//! Scope rule for an amendment operation targeting `op_target`:
+//! - A rule whose citation equals `op_target` is always affected.
+//! - An ancestor rule whose citation strictly contains `op_target` is always
+//!   affected, because it encodes the broader scope edited by the operation.
+//! - A descendant rule strictly nested under `op_target` is affected only by
+//!   modifying operations (`strike`, `strike-insert`, `amend-to-read`,
+//!   `repeal`, `redesignate`). Additive operations (`add-end`, `insert-after`,
+//!   `insert-before`) append new provisions and do not alter existing children.
+// Rust guideline compliant 2026-02-21
+
+use serde::{Deserialize, Serialize};
+
+use crate::errors::RuntimeError;
+
+/// Bill or regulatory amendment operation driving cascade blast-radius pruning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AmendmentOperation {
+    /// Append new text at the end of the target provision.
+    AddEnd,
+    /// Insert new text immediately after a target anchor.
+    InsertAfter,
+    /// Insert new text immediately before a target anchor.
+    InsertBefore,
+    /// Strike existing text within the target provision.
+    Strike,
+    /// Strike existing text and insert replacement text.
+    StrikeInsert,
+    /// Replace the target provision in full ("amended to read as follows").
+    AmendToRead,
+    /// Repeal the target provision.
+    Repeal,
+    /// Redesignate/renumber existing subdivisions within the target provision.
+    Redesignate,
+}
+
+/// All additive operations that append new text without altering existing children.
+pub const ADDITIVE_OPERATIONS: &[AmendmentOperation] = &[
+    AmendmentOperation::AddEnd,
+    AmendmentOperation::InsertAfter,
+    AmendmentOperation::InsertBefore,
+];
+
+/// All modifying operations that rewrite, strike, repeal, or renumber existing text.
+pub const MODIFYING_OPERATIONS: &[AmendmentOperation] = &[
+    AmendmentOperation::Strike,
+    AmendmentOperation::StrikeInsert,
+    AmendmentOperation::AmendToRead,
+    AmendmentOperation::Repeal,
+    AmendmentOperation::Redesignate,
+];
+
+impl AmendmentOperation {
+    /// Parse a canonical kebab-case amendment operation name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::MalformedTestCase`] if `raw` is not one of the
+    /// eight recognized additive or modifying operation kinds.
+    pub fn parse(raw: &str) -> Result<Self, RuntimeError> {
+        match raw.trim() {
+            "add-end" => Ok(Self::AddEnd),
+            "insert-after" => Ok(Self::InsertAfter),
+            "insert-before" => Ok(Self::InsertBefore),
+            "strike" => Ok(Self::Strike),
+            "strike-insert" => Ok(Self::StrikeInsert),
+            "amend-to-read" => Ok(Self::AmendToRead),
+            "repeal" => Ok(Self::Repeal),
+            "redesignate" => Ok(Self::Redesignate),
+            other => Err(RuntimeError::MalformedTestCase(format!(
+                "unsupported cascade amendment operation {other:?}"
+            ))),
+        }
+    }
+
+    /// Return the canonical kebab-case wire name of this operation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AddEnd => "add-end",
+            Self::InsertAfter => "insert-after",
+            Self::InsertBefore => "insert-before",
+            Self::Strike => "strike",
+            Self::StrikeInsert => "strike-insert",
+            Self::AmendToRead => "amend-to-read",
+            Self::Repeal => "repeal",
+            Self::Redesignate => "redesignate",
+        }
+    }
+
+    /// Return `true` if this operation only appends new provisions.
+    pub const fn is_additive(self) -> bool {
+        matches!(self, Self::AddEnd | Self::InsertAfter | Self::InsertBefore)
+    }
+
+    /// Return `true` if this operation can alter or renumber existing descendants.
+    pub const fn is_modifying(self) -> bool {
+        !self.is_additive()
+    }
+}
+
+fn match_dotted_abbrev(tail: &str, first: u8, second: u8, third: u8) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    if bytes.first().copied() != Some(first) || bytes.get(1).copied() != Some(b'.') {
+        return None;
+    }
+    let mut index: usize = 2;
+    for expected in [second, third] {
+        while let Some(ch) = tail.get(index..).and_then(|s| s.chars().next()) {
+            if ch.is_whitespace() {
+                index = index.saturating_add(ch.len_utf8());
+            } else {
+                break;
+            }
+        }
+        if bytes.get(index).copied() != Some(expected)
+            || bytes.get(index.saturating_add(1)).copied() != Some(b'.')
+        {
+            return None;
+        }
+        index = index.saturating_add(2);
+    }
+    Some(index)
+}
+
+fn consume_whitespace(tail: &str, start: usize) -> usize {
+    let mut index = start;
+    while let Some(ch) = tail.get(index..).and_then(|s| s.chars().next()) {
+        if ch.is_whitespace() {
+            index = index.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+fn match_irc_prefix(tail: &str) -> Option<usize> {
+    if !tail.starts_with("IRC") {
+        return None;
+    }
+    let after_irc = consume_whitespace(tail, 3);
+    if after_irc == 3 {
+        return None;
+    }
+    let after_marker = if let Some(rest) = tail.get(after_irc..) {
+        if rest.starts_with("section") {
+            let after_section = consume_whitespace(tail, after_irc.saturating_add(7));
+            if after_section > after_irc.saturating_add(7) {
+                after_section
+            } else {
+                return None;
+            }
+        } else if rest.starts_with('§') {
+            consume_whitespace(tail, after_irc.saturating_add('§'.len_utf8()))
+        } else {
+            after_irc
+        }
+    } else {
+        return None;
+    };
+    let next_byte = tail.as_bytes().get(after_marker).copied()?;
+    next_byte.is_ascii_digit().then_some(after_marker)
+}
+
+/// Normalize statutory and regulatory citation spellings to a canonical form.
+///
+/// Collapses dotted `U.S.C.` / `C.F.R.` variants, expands `IRC` / `IRC section`
+/// / `IRC §` citations to Title 26 `26 USC`, strips section symbols (`§`), and
+/// normalizes runs of whitespace.
+pub fn normalize_citation(citation: &str) -> String {
+    if citation.is_empty() {
+        return String::new();
+    }
+    let mut normalized = String::with_capacity(citation.len());
+    let mut index: usize = 0;
+    let mut prev_is_word = false;
+
+    while let Some(tail) = citation.get(index..) {
+        let Some(ch) = tail.chars().next() else {
+            break;
+        };
+        if !prev_is_word {
+            if let Some(len) = match_dotted_abbrev(tail, b'U', b'S', b'C') {
+                normalized.push_str("USC");
+                index = index.saturating_add(len);
+                prev_is_word = true;
+                continue;
+            }
+            if let Some(len) = match_dotted_abbrev(tail, b'C', b'F', b'R') {
+                normalized.push_str("CFR");
+                index = index.saturating_add(len);
+                prev_is_word = true;
+                continue;
+            }
+            if let Some(len) = match_irc_prefix(tail) {
+                normalized.push_str("26 USC ");
+                index = index.saturating_add(len);
+                prev_is_word = false;
+                continue;
+            }
+        }
+        if ch == '§' {
+            normalized.push(' ');
+            prev_is_word = false;
+        } else {
+            normalized.push(ch);
+            prev_is_word = ch.is_alphanumeric() || ch == '_';
+        }
+        index = index.saturating_add(ch.len_utf8());
+    }
+
+    normalized
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Return `true` iff `descendant` is strictly nested inside `ancestor`.
+///
+/// Both arguments are normalized before comparison. Structural boundaries are
+/// `(`, `.`, and (for `urn:` citations) `:`, preventing false prefix matches
+/// such as `7 USC 201` matching `7 USC 2015`.
+pub fn is_ancestor(ancestor: &str, descendant: &str) -> bool {
+    let anc = normalize_citation(ancestor);
+    let desc = normalize_citation(descendant);
+    if anc.is_empty() || desc.is_empty() || anc == desc {
+        return false;
+    }
+    let Some(rest) = desc.strip_prefix(anc.as_str()) else {
+        return false;
+    };
+    rest.starts_with('(')
+        || rest.starts_with('.')
+        || (anc.starts_with("urn:") && rest.starts_with(':'))
+}
+
+/// Return `true` iff an amendment operation on `op_target` affects `rule_citation`.
+///
+/// Exact matches and ancestor scopes are affected by every operation. Descendant
+/// citations are affected only by modifying operations, never additive ones.
+pub fn op_affects_citation(
+    rule_citation: &str,
+    op_target: &str,
+    operation: AmendmentOperation,
+) -> bool {
+    let rule = normalize_citation(rule_citation);
+    let target = normalize_citation(op_target);
+    if rule.is_empty() || target.is_empty() {
+        return false;
+    }
+    if rule == target {
+        return true;
+    }
+    if is_ancestor(&rule, &target) {
+        return true;
+    }
+    if is_ancestor(&target, &rule) {
+        return operation.is_modifying();
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_collapses_usc_cfr_irc_and_section_symbols() {
+        assert_eq!(
+            normalize_citation("20 U.S.C. 1070a(b)(5)"),
+            "20 USC 1070a(b)(5)"
+        );
+        assert_eq!(
+            normalize_citation("20 U. S. C. § 1070a(b)(5)"),
+            "20 USC 1070a(b)(5)"
+        );
+        assert_eq!(normalize_citation("7 C.F.R. § 273.3(a)"), "7 CFR 273.3(a)");
+        assert_eq!(
+            normalize_citation("IRC section 63(c)(5)"),
+            "26 USC 63(c)(5)"
+        );
+        assert_eq!(normalize_citation("IRC § 24(h)"), "26 USC 24(h)");
+        assert_eq!(normalize_citation("IRC §24(h)"), "26 USC 24(h)");
+        assert_eq!(normalize_citation("IRC 32(a)"), "26 USC 32(a)");
+        // Word boundaries prevent mangling unrelated tokens.
+        assert_eq!(normalize_citation("CIRC 63"), "CIRC 63");
+        assert_eq!(normalize_citation("IRC section alpha"), "IRC section alpha");
+    }
+
+    #[test]
+    fn ancestor_checks_require_structural_delimiters() {
+        assert!(is_ancestor("7 USC 2015", "7 USC 2015(d)(2)(A)"));
+        assert!(is_ancestor("7 CFR 273", "7 CFR 273.3"));
+        assert!(is_ancestor("26 U.S.C. § 32", "IRC section 32(a)(1)"));
+        assert!(is_ancestor(
+            "urn:rkaf:us:cfr:7:273",
+            "urn:rkaf:us:cfr:7:273.3"
+        ));
+        assert!(is_ancestor(
+            "urn:rkaf:us:usc:7:2015",
+            "urn:rkaf:us:usc:7:2015:d"
+        ));
+        assert!(!is_ancestor("7 USC 2015", "7 USC 2015"));
+        assert!(!is_ancestor("7 USC 201", "7 USC 2015"));
+        assert!(!is_ancestor("7 CFR 273.3", "7 CFR 273.30"));
+        assert!(!is_ancestor("", "7 USC 2015"));
+    }
+
+    #[test]
+    fn additive_ops_prune_descendants_while_modifying_ops_propagate() {
+        let parent = "7 U.S.C. § 2015";
+        let child = "7 USC 2015(d)(2)(A)";
+        let grand_parent = "7 CFR 273";
+        let sub_section = "7 CFR 273.3(a)";
+
+        for op in ADDITIVE_OPERATIONS {
+            assert!(op.is_additive());
+            assert!(!op.is_modifying());
+            // Exact match and ancestor scopes are always affected.
+            assert!(op_affects_citation(parent, "7 USC 2015", *op));
+            assert!(op_affects_citation(grand_parent, sub_section, *op));
+            // Existing descendants are NOT impacted by additive parent edits.
+            assert!(
+                !op_affects_citation(child, parent, *op),
+                "additive op {} must not mark descendant {child} impacted",
+                op.as_str()
+            );
+            assert!(!op_affects_citation(sub_section, grand_parent, *op));
+            // Unrelated citations are never impacted.
+            assert!(!op_affects_citation("7 USC 2016", parent, *op));
+        }
+
+        for op in MODIFYING_OPERATIONS {
+            assert!(op.is_modifying());
+            assert!(!op.is_additive());
+            assert!(op_affects_citation(parent, "7 USC 2015", *op));
+            assert!(op_affects_citation(grand_parent, sub_section, *op));
+            // Modifying parent edits propagate to existing descendants.
+            assert!(
+                op_affects_citation(child, parent, *op),
+                "modifying op {} must propagate to descendant {child}",
+                op.as_str()
+            );
+            assert!(op_affects_citation(sub_section, grand_parent, *op));
+            assert!(!op_affects_citation("7 USC 2016", parent, *op));
+        }
+    }
+
+    #[test]
+    fn unknown_operation_fails_closed() {
+        assert!(AmendmentOperation::parse("append-ish").is_err());
+        assert!(AmendmentOperation::parse("").is_err());
+    }
+}

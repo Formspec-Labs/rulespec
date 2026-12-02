@@ -1,0 +1,65 @@
+{
+  "@context": "../../context/rkaf-context.jsonld",
+  "@id": "urn:rkaf:fixture:beh:casc-additive-prune:case1",
+  "@type": "rkaf:BehaviorTestCase",
+  "rkaf:behaviorContract": "rkaf:CascadeClosureV1",
+  "rkaf:cascadeSeed": "urn:rkaf:fixture:casc:sec-2015",
+  "cascadeContext": {
+    "operation": "add-end",
+    "targetCitation": "7 USC 2015"
+  },
+  "rkaf:rationale": "An additive operation (add-end) on parent citation 7 USC 2015 impacts exact-scope and ancestor rules, but prunes existing descendant rules (7 USC 2015(d)(2)(A), 7 USC 2015(e)) and their private work products from affectedSet.",
+  "rkaf:input": {
+    "@graph": [
+      {
+        "@id": "urn:rkaf:fixture:casc:sec-2015",
+        "@type": "rkaf:Assertion",
+        "dcterms:identifier": "7 U.S.C. § 2015",
+        "rkaf:assertionOrigin": "rkaf:humanAsserted",
+        "rkaf:epistemicBasis": "rkaf:editorialAssertion"
+      },
+      {
+        "@id": "urn:rkaf:fixture:casc:rule-parent",
+        "@type": "rkaf:Assertion",
+        "dcterms:identifier": "7 USC 2015",
+        "rkaf:assertionOrigin": "rkaf:humanAsserted",
+        "rkaf:epistemicBasis": "rkaf:editorialAssertion",
+        "rkaf:derivedFromFragment": "urn:rkaf:fixture:casc:sec-2015"
+      },
+      {
+        "@id": "urn:rkaf:fixture:casc:wp-parent",
+        "@type": "rkaf:GeneratedWorkProduct",
+        "rkaf:justifiedByAssertion": "urn:rkaf:fixture:casc:rule-parent"
+      },
+      {
+        "@id": "urn:rkaf:fixture:casc:rule-descendant-d2a",
+        "@type": "rkaf:Assertion",
+        "dcterms:identifier": "7 USC 2015(d)(2)(A)",
+        "rkaf:assertionOrigin": "rkaf:humanAsserted",
+        "rkaf:epistemicBasis": "rkaf:editorialAssertion",
+        "rkaf:derivedFromFragment": "urn:rkaf:fixture:casc:sec-2015"
+      },
+      {
+        "@id": "urn:rkaf:fixture:casc:wp-descendant-d2a",
+        "@type": "rkaf:GeneratedWorkProduct",
+        "rkaf:justifiedByAssertion": "urn:rkaf:fixture:casc:rule-descendant-d2a"
+      },
+      {
+        "@id": "urn:rkaf:fixture:casc:rule-descendant-e",
+        "@type": "rkaf:Assertion",
+        "dcterms:identifier": "7 U. S. C. 2015(e)",
+        "rkaf:assertionOrigin": "rkaf:humanAsserted",
+        "rkaf:epistemicBasis": "rkaf:editorialAssertion",
+        "rkaf:hasAuthority": "urn:rkaf:fixture:casc:sec-2015"
+      }
+    ]
+  },
+  "rkaf:expectedOutput": {
+    "affectedSet": [
+      "urn:rkaf:fixture:casc:rule-parent",
+      "urn:rkaf:fixture:casc:sec-2015",
+      "urn:rkaf:fixture:casc:wp-parent"
+    ],
+    "algorithm": "rkaf:CascadeClosureV1"
+  }
+}

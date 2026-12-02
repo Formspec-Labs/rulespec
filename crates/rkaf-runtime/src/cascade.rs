@@ -8,7 +8,131 @@
 use chrono::{DateTime, FixedOffset};
 use serde_json::{json, Value};
 
-use crate::{errors::RuntimeError, graph::Graph, verdict::Verdict};
+use crate::{
+    citation_scope::{is_ancestor, op_affects_citation, AmendmentOperation},
+    errors::RuntimeError,
+    graph::Graph,
+    verdict::Verdict,
+};
+
+/// Citation-scope pruning parameters for an amendment-triggered cascade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CascadeScope<'a> {
+    /// Statutory or regulatory citation targeted by the amendment operation.
+    pub target_citation: &'a str,
+    /// Amendment operation kind (additive vs. modifying).
+    pub operation: AmendmentOperation,
+}
+
+fn nonempty_str(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn collect_nonempty_strs<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_nonempty_strs(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract statutory or regulatory citations declared on a node.
+///
+/// Explicit citation fields (`citation`, `rkaf:hasRegulatoryIdentifier`) take
+/// precedence over `dcterms:identifier`, which in turn takes precedence over
+/// `rkaf:hasArtifactIdentifier` so opaque artifact identifiers do not mask a
+/// node's statutory citation during additive-cascade pruning.
+pub fn node_citations(node: &Value) -> Vec<&str> {
+    let mut explicit = Vec::new();
+    for field in ["citation", "rkaf:hasRegulatoryIdentifier"] {
+        if let Some(value) = node.get(field) {
+            collect_nonempty_strs(value, &mut explicit);
+        }
+    }
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    for field in ["dcterms:identifier", "rkaf:hasArtifactIdentifier"] {
+        let mut fallback = Vec::new();
+        if let Some(value) = node.get(field) {
+            collect_nonempty_strs(value, &mut fallback);
+        }
+        if !fallback.is_empty() {
+            return fallback;
+        }
+    }
+    Vec::new()
+}
+
+/// Extract the first statutory or regulatory citation declared on a node.
+pub fn node_citation(node: &Value) -> Option<&str> {
+    node_citations(node).into_iter().next()
+}
+
+fn parse_cascade_scope<'a>(
+    test_case: &'a Value,
+    seed: &str,
+    graph: &'a Graph<'a>,
+) -> Result<Option<CascadeScope<'a>>, RuntimeError> {
+    let Some(raw) = test_case.get("cascadeContext") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(RuntimeError::MalformedTestCase(
+            "cascadeContext must be a JSON object".into(),
+        ));
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "operation" | "targetCitation") {
+            return Err(RuntimeError::MalformedTestCase(format!(
+                "cascadeContext contains unknown field {key:?}"
+            )));
+        }
+    }
+    let op_raw = obj
+        .get("operation")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            RuntimeError::MalformedTestCase(
+                "cascadeContext requires a string `operation` field".into(),
+            )
+        })?;
+    let operation = AmendmentOperation::parse(op_raw)?;
+    let target_citation = match obj.get("targetCitation") {
+        Some(value) => nonempty_str(value).ok_or_else(|| {
+            RuntimeError::MalformedTestCase(
+                "cascadeContext.targetCitation must be a nonempty string".into(),
+            )
+        })?,
+        None => graph
+            .find(seed)
+            .and_then(node_citation)
+            .ok_or_else(|| {
+                RuntimeError::MalformedTestCase(format!(
+                    "cascadeContext requires targetCitation or a citation on seed node {seed:?}"
+                ))
+            })?,
+    };
+    Ok(Some(CascadeScope {
+        target_citation,
+        operation,
+    }))
+}
 
 /// Parse an RFC-3339 timestamp into a timezone-aware `DateTime`. We use
 /// the timezone-preserving parser (`parse_from_rfc3339`) so semantic
@@ -74,7 +198,8 @@ pub fn evaluate(test_case: &Value, graph: &Graph) -> Result<Verdict, RuntimeErro
         })?),
         None => None,
     };
-    let affected = closure(seed, as_of.as_ref(), graph)?;
+    let scope = parse_cascade_scope(test_case, seed, graph)?;
+    let affected = closure_with_scope(seed, as_of.as_ref(), scope, graph)?;
 
     let mut affected_vec: Vec<Value> = affected.into_iter().map(Value::String).collect();
     affected_vec.sort_by(|a, b| a.as_str().unwrap_or("").cmp(b.as_str().unwrap_or("")));
@@ -95,6 +220,28 @@ pub fn closure(
     as_of: Option<&DateTime<FixedOffset>>,
     graph: &Graph,
 ) -> Result<Vec<String>, RuntimeError> {
+    closure_with_scope(seed, as_of, None, graph)
+}
+
+/// Compute CascadeClosureV1 with optional additive-vs-modifying citation pruning.
+///
+/// When `scope` carries an additive operation (`add-end`, `insert-after`,
+/// `insert-before`) targeting a parent citation, existing descendant rules
+/// strictly nested under that citation are pruned from the blast radius and
+/// their private downstream dependents are not traversed. Modifying operations
+/// (`strike`, `strike-insert`, `amend-to-read`, `repeal`, `redesignate`)
+/// propagate to descendants as usual.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::MalformedTestCase`] if any reached node has a
+/// dangling or malformed `rkaf:hasEffectivePeriod` when `as_of` is set.
+pub fn closure_with_scope(
+    seed: &str,
+    as_of: Option<&DateTime<FixedOffset>>,
+    scope: Option<CascadeScope<'_>>,
+    graph: &Graph,
+) -> Result<Vec<String>, RuntimeError> {
     use std::collections::HashSet;
     use std::collections::VecDeque;
 
@@ -106,6 +253,21 @@ pub fn closure(
     while let Some(current) = queue.pop_front() {
         for predicate in CASCADE_EDGES {
             for incoming in graph.incoming(&current, predicate) {
+                if let Some(cascade_scope) = scope {
+                    if cascade_scope.operation.is_additive() {
+                        let citations = node_citations(incoming);
+                        // Prune only when every declared citation on the node is
+                        // strictly nested under the amended parent; a node that
+                        // also covers the target or an ancestor stays impacted.
+                        if !citations.is_empty()
+                            && citations.iter().all(|citation| {
+                                is_ancestor(cascade_scope.target_citation, citation)
+                            })
+                        {
+                            continue;
+                        }
+                    }
+                }
                 if !is_active(incoming, as_of, graph)? {
                     continue;
                 }
@@ -119,6 +281,25 @@ pub fn closure(
     }
 
     Ok(visited.into_iter().collect())
+}
+
+/// Filter nodes carrying citations impacted by an amendment operation.
+///
+/// Matches exact target citations, ancestor container citations, and (only for
+/// modifying operations) descendant citations via [`op_affects_citation`].
+pub fn affected_nodes_by_citation<'a>(
+    nodes: impl IntoIterator<Item = &'a Value>,
+    target_citation: &str,
+    operation: AmendmentOperation,
+) -> Vec<&'a Value> {
+    nodes
+        .into_iter()
+        .filter(|node| {
+            node_citations(node)
+                .into_iter()
+                .any(|citation| op_affects_citation(citation, target_citation, operation))
+        })
+        .collect()
 }
 
 /// Per spec §2.2 active filter. Two exclusions:
@@ -348,5 +529,244 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    fn hierarchical_citation_graph() -> Value {
+        json!({
+            "@graph": [
+                {
+                    "@id": "sec-2015",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 U.S.C. § 2015"
+                },
+                {
+                    "@id": "rule-exact",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 USC 2015",
+                    "rkaf:derivedFromFragment": "sec-2015"
+                },
+                {
+                    "@id": "wp-exact",
+                    "@type": "rkaf:GeneratedWorkProduct",
+                    "rkaf:justifiedByAssertion": "rule-exact"
+                },
+                {
+                    "@id": "rule-child-d2a",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 USC 2015(d)(2)(A)",
+                    "rkaf:derivedFromFragment": "sec-2015"
+                },
+                {
+                    "@id": "wp-child-d2a",
+                    "@type": "rkaf:GeneratedWorkProduct",
+                    "rkaf:justifiedByAssertion": "rule-child-d2a"
+                },
+                {
+                    "@id": "rule-child-e",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 U. S. C. 2015(e)",
+                    "rkaf:hasAuthority": "sec-2015"
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn additive_ops_prune_descendants_and_their_private_dependents() {
+        use crate::citation_scope::ADDITIVE_OPERATIONS;
+
+        let payload = hierarchical_citation_graph();
+        let graph = Graph::from_payload(&payload).unwrap();
+
+        for op in ADDITIVE_OPERATIONS {
+            let scope = CascadeScope {
+                target_citation: "7 USC 2015",
+                operation: *op,
+            };
+            let mut affected = closure_with_scope("sec-2015", None, Some(scope), &graph).unwrap();
+            affected.sort();
+            assert_eq!(
+                affected,
+                vec!["rule-exact", "sec-2015", "wp-exact"],
+                "additive op {} must prune descendant rules and their work products",
+                op.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn modifying_ops_propagate_to_all_descendants_and_dependents() {
+        use crate::citation_scope::MODIFYING_OPERATIONS;
+
+        let payload = hierarchical_citation_graph();
+        let graph = Graph::from_payload(&payload).unwrap();
+
+        for op in MODIFYING_OPERATIONS {
+            let scope = CascadeScope {
+                target_citation: "7 USC 2015",
+                operation: *op,
+            };
+            let mut affected = closure_with_scope("sec-2015", None, Some(scope), &graph).unwrap();
+            affected.sort();
+            assert_eq!(
+                affected,
+                vec![
+                    "rule-child-d2a",
+                    "rule-child-e",
+                    "rule-exact",
+                    "sec-2015",
+                    "wp-child-d2a",
+                    "wp-exact",
+                ],
+                "modifying op {} must propagate to descendants",
+                op.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn additive_op_on_child_still_impacts_ancestor_scope_rule() {
+        let payload = json!({
+            "@graph": [
+                {
+                    "@id": "sub-d",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 USC 2015(d)"
+                },
+                {
+                    "@id": "rule-parent",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 USC 2015",
+                    "rkaf:operationallyDependsOn": "sub-d"
+                },
+                {
+                    "@id": "rule-grandchild",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 USC 2015(d)(2)(A)",
+                    "rkaf:derivedFromFragment": "sub-d"
+                }
+            ]
+        });
+        let graph = Graph::from_payload(&payload).unwrap();
+        let scope = CascadeScope {
+            target_citation: "7 U.S.C. § 2015(d)",
+            operation: AmendmentOperation::AddEnd,
+        };
+        let mut affected = closure_with_scope("sub-d", None, Some(scope), &graph).unwrap();
+        affected.sort();
+        assert_eq!(affected, vec!["rule-parent", "sub-d"]);
+    }
+
+    #[test]
+    fn evaluate_derives_target_citation_from_seed_and_rejects_unknown_op() {
+        let payload = hierarchical_citation_graph();
+        let graph = Graph::from_payload(&payload).unwrap();
+        let case = json!({
+            "@type": "rkaf:BehaviorTestCase",
+            "rkaf:behaviorContract": "rkaf:CascadeClosureV1",
+            "rkaf:cascadeSeed": "sec-2015",
+            "cascadeContext": { "operation": "insert-after" },
+            "rkaf:input": payload
+        });
+        let verdict = evaluate(&case, &graph).unwrap();
+        assert_eq!(
+            verdict.output["affectedSet"],
+            json!(["rule-exact", "sec-2015", "wp-exact"])
+        );
+
+        let bad = json!({
+            "@type": "rkaf:BehaviorTestCase",
+            "rkaf:behaviorContract": "rkaf:CascadeClosureV1",
+            "rkaf:cascadeSeed": "sec-2015",
+            "cascadeContext": { "operation": "unknown-op" },
+            "rkaf:input": payload
+        });
+        assert!(matches!(
+            evaluate(&bad, &graph),
+            Err(RuntimeError::MalformedTestCase(_))
+        ));
+    }
+
+    #[test]
+    fn affected_nodes_by_citation_handles_irc_format_drift() {
+        let nodes = vec![
+            json!({"@id": "p", "dcterms:identifier": "IRC section 63"}),
+            json!({"@id": "c", "dcterms:identifier": "26 U.S.C. § 63(c)(5)"}),
+            json!({"@id": "other", "dcterms:identifier": "26 USC 630"}),
+        ];
+        let additive: Vec<_> =
+            affected_nodes_by_citation(&nodes, "26 USC 63", AmendmentOperation::InsertBefore)
+                .into_iter()
+                .filter_map(|n| n["@id"].as_str())
+                .collect();
+        assert_eq!(additive, vec!["p"]);
+
+        let modifying: Vec<_> =
+            affected_nodes_by_citation(&nodes, "26 USC 63", AmendmentOperation::Redesignate)
+                .into_iter()
+                .filter_map(|n| n["@id"].as_str())
+                .collect();
+        assert_eq!(modifying, vec!["p", "c"]);
+    }
+
+    #[test]
+    fn multi_citation_node_covering_parent_and_child_stays_impacted_on_additive_op() {
+        let payload = json!({
+            "@graph": [
+                {
+                    "@id": "sec-2015",
+                    "@type": "rkaf:Assertion",
+                    "dcterms:identifier": "7 USC 2015"
+                },
+                {
+                    "@id": "rule-mixed",
+                    "@type": "rkaf:Assertion",
+                    "rkaf:hasArtifactIdentifier": ["7 USC 2015(d)(2)(A)", "7 USC 2015"],
+                    "rkaf:derivedFromFragment": "sec-2015"
+                },
+                {
+                    "@id": "rule-only-children",
+                    "@type": "rkaf:Assertion",
+                    "rkaf:hasArtifactIdentifier": ["7 USC 2015(d)(2)(A)", "7 USC 2015(e)"],
+                    "rkaf:derivedFromFragment": "sec-2015"
+                }
+            ]
+        });
+        let graph = Graph::from_payload(&payload).unwrap();
+        let scope = CascadeScope {
+            target_citation: "7 USC 2015",
+            operation: AmendmentOperation::AddEnd,
+        };
+        let mut affected = closure_with_scope("sec-2015", None, Some(scope), &graph).unwrap();
+        affected.sort();
+        assert_eq!(affected, vec!["rule-mixed", "sec-2015"]);
+    }
+
+    #[test]
+    fn opaque_artifact_identifier_does_not_block_explicit_citation_pruning() {
+        let payload = json!({
+            "@graph": [
+                {
+                    "@id": "sec-2015",
+                    "@type": "rkaf:Artifact",
+                    "dcterms:identifier": "7 USC 2015",
+                    "rkaf:hasArtifactIdentifier": "urn:rulespec:artifact:sec-2015"
+                },
+                {
+                    "@id": "child-artifact",
+                    "@type": "rkaf:Artifact",
+                    "dcterms:identifier": "7 USC 2015(d)(2)(A)",
+                    "rkaf:hasArtifactIdentifier": "urn:rulespec:artifact:opaque-child",
+                    "rkaf:derivedFromFragment": "sec-2015"
+                }
+            ]
+        });
+        let graph = Graph::from_payload(&payload).unwrap();
+        let scope = CascadeScope {
+            target_citation: "7 USC 2015",
+            operation: AmendmentOperation::InsertAfter,
+        };
+        let affected = closure_with_scope("sec-2015", None, Some(scope), &graph).unwrap();
+        assert_eq!(affected, vec!["sec-2015"]);
     }
 }
