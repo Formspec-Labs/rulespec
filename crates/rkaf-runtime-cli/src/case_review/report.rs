@@ -241,7 +241,7 @@ pub fn compare(
         .map(|p| {
             let bytes =
                 fs::read(p).with_context(|| format!("Read column mapping {}", p.display()))?;
-            serde_json::from_slice::<Columns>(&bytes)
+            rkaf_runtime::admission::parse_json_bytes::<Columns>(&bytes)
                 .with_context(|| format!("Parse column mapping {}", p.display()))
         })
         .transpose()?
@@ -282,7 +282,7 @@ pub fn compare(
             .zip(proposed_graph.as_ref())
             .map(|(policy, graph)| policy.evaluate(graph, &case, issue.as_deref()));
         rows.push(CaseRow {
-            record_number: index + 1,
+            record_number: index.saturating_add(1),
             comparison: Comparison::for_case(&case, &baseline),
             proposed_comparison: proposed
                 .as_ref()
@@ -327,11 +327,15 @@ impl Reconciliation {
         let mut totals = Self::default();
         for comparison in comparisons {
             match comparison {
-                Comparison::Agreement => totals.agreement += 1,
-                Comparison::Difference => totals.difference += 1,
-                Comparison::Unresolved => totals.unresolved += 1,
-                Comparison::HistoricalRuleAbsent => totals.historical_rule_absent += 1,
-                Comparison::OutsidePolicyScope => totals.outside_policy_scope += 1,
+                Comparison::Agreement => totals.agreement = totals.agreement.saturating_add(1),
+                Comparison::Difference => totals.difference = totals.difference.saturating_add(1),
+                Comparison::Unresolved => totals.unresolved = totals.unresolved.saturating_add(1),
+                Comparison::HistoricalRuleAbsent => {
+                    totals.historical_rule_absent = totals.historical_rule_absent.saturating_add(1);
+                }
+                Comparison::OutsidePolicyScope => {
+                    totals.outside_policy_scope = totals.outside_policy_scope.saturating_add(1);
+                }
             }
         }
         totals
@@ -352,11 +356,17 @@ impl Changes {
         let mut totals = Self::default();
         for change in rows.iter().filter_map(|row| row.selection_change) {
             match change {
-                SelectionChange::Changed => totals.changed += 1,
-                SelectionChange::Unchanged => totals.unchanged += 1,
-                SelectionChange::PreviouslyUnresolved => totals.previously_unresolved += 1,
-                SelectionChange::ProposedUnresolved => totals.proposed_unresolved += 1,
-                SelectionChange::BothUnresolved => totals.both_unresolved += 1,
+                SelectionChange::Changed => totals.changed = totals.changed.saturating_add(1),
+                SelectionChange::Unchanged => totals.unchanged = totals.unchanged.saturating_add(1),
+                SelectionChange::PreviouslyUnresolved => {
+                    totals.previously_unresolved = totals.previously_unresolved.saturating_add(1);
+                }
+                SelectionChange::ProposedUnresolved => {
+                    totals.proposed_unresolved = totals.proposed_unresolved.saturating_add(1);
+                }
+                SelectionChange::BothUnresolved => {
+                    totals.both_unresolved = totals.both_unresolved.saturating_add(1);
+                }
             }
         }
         totals
@@ -473,7 +483,12 @@ pub fn write_report(report: &mut Report, out: &Path) -> Result<()> {
 fn report_html(report: &str, totals: &str, cases: &str) -> Result<String> {
     let view = serde_json::to_string(case::CASE_VIEW)?;
     let mut template = include_str!("report.html");
-    let mut html = String::with_capacity(template.len() + report.len() + cases.len() + view.len());
+    let capacity = template
+        .len()
+        .saturating_add(report.len())
+        .saturating_add(cases.len())
+        .saturating_add(view.len());
+    let mut html = String::with_capacity(capacity);
     // Only the remaining template contains slots. Inserted case text is always literal.
     for (marker, json) in [
         ("{{REPORT}}", report),

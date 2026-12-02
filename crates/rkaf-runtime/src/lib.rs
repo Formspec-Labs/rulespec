@@ -14,7 +14,9 @@
 //! produce identical outputs on the corpus under `fixtures/behavior/`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::arithmetic_side_effects)]
 
+pub mod admission;
 pub mod bridge;
 pub mod cascade;
 pub mod concept;
@@ -28,6 +30,11 @@ pub mod stale;
 pub mod temporal;
 pub mod verdict;
 
+#[doc(inline)]
+pub use admission::{
+    load_offline_bundle, parse_json, parse_test_case, runtime_identity, validate_json,
+    verify_offline_bundle, RuntimeIdentity, VerifiedBundle,
+};
 pub use errors::RuntimeError;
 pub use graph::Graph;
 pub use runtime::Runtime;

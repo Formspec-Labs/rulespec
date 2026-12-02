@@ -32,8 +32,9 @@ fn max_on_lattice(a: &str, b: &str) -> String {
 }
 
 fn min_on_lattice(a: &str, b: &str) -> String {
-    let ra = rank(a).unwrap_or(LATTICE.len() - 1);
-    let rb = rank(b).unwrap_or(LATTICE.len() - 1);
+    let highest = LATTICE.len().saturating_sub(1);
+    let ra = rank(a).unwrap_or(highest);
+    let rb = rank(b).unwrap_or(highest);
     LATTICE[ra.min(rb)].to_string()
 }
 
@@ -420,7 +421,7 @@ fn step_down_lattice(level: &str) -> String {
     if r == 0 {
         level.to_string()
     } else {
-        LATTICE[r - 1].to_string()
+        LATTICE[r.saturating_sub(1)].to_string()
     }
 }
 

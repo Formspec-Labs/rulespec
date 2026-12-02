@@ -44,7 +44,7 @@ pub fn select_consumer<'a>(
         (first, None) => Ok(first),
         (_, Some(_)) => Err(RuntimeError::MalformedTestCase(format!(
             "graph carries {} BridgeConsumerRegistration nodes; the BehaviorTestCase MUST set rkaf:evaluationConsumer to the @id of the BCR to use",
-            registrations.count() + 2
+            registrations.count().saturating_add(2)
         ))),
     }
 }

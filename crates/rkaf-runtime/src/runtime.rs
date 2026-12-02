@@ -18,6 +18,8 @@ impl Runtime {
     /// Evaluate a single `BehaviorTestCase`. The runtime is stateless; this
     /// is an associated function for ergonomics.
     pub fn evaluate(test_case: &Value) -> Result<Verdict, RuntimeError> {
+        crate::admission::reject_reserved_wire_fields(test_case, "$")?;
+
         // Verify the wrapper @type.
         match test_case.get("@type").and_then(Value::as_str) {
             Some("rkaf:BehaviorTestCase") => {}
@@ -67,6 +69,31 @@ impl Runtime {
                 actual: verdict.output,
             })
         }
+    }
+
+    /// Strictly admit raw JSON text and evaluate the `BehaviorTestCase`.
+    ///
+    /// Rejects duplicate JSON keys, reserved-but-unimplemented wire fields
+    /// (even when `null`), unknown envelope fields, and unknown buffered-enum
+    /// fields before dispatching the behavioral contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Parse`] on admission failure or any contract error.
+    pub fn evaluate_json(raw: &str) -> Result<Verdict, RuntimeError> {
+        let test_case = crate::admission::parse_test_case(raw)?;
+        Self::evaluate(&test_case)
+    }
+
+    /// Strictly admit raw JSON text and verify output against `rkaf:expectedOutput`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Parse`] on admission failure,
+    /// [`RuntimeError::OutputMismatch`] on divergence, or any contract error.
+    pub fn evaluate_and_check_json(raw: &str) -> Result<Verdict, RuntimeError> {
+        let test_case = crate::admission::parse_test_case(raw)?;
+        Self::evaluate_and_check(&test_case)
     }
 }
 

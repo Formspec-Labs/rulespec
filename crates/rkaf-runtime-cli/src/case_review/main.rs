@@ -1,6 +1,9 @@
 //! Compares recorded rule versions against a local Rulespec policy.
 // Rust guideline compliant 2026-02-21
 
+#![forbid(unsafe_code)]
+#![deny(clippy::arithmetic_side_effects)]
+
 mod case;
 mod evidence;
 mod policy;
@@ -153,7 +156,8 @@ fn save(mut report: Report, out: &Path) -> Result<()> {
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = std::fs::read(path).with_context(|| format!("Read {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("Parse {}", path.display()))
+    rkaf_runtime::admission::parse_json_bytes(&bytes)
+        .with_context(|| format!("Parse {}", path.display()))
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {

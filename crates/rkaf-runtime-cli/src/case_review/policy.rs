@@ -104,7 +104,7 @@ impl Policy {
     ) -> Result<Self> {
         let bytes = fs::read(path).with_context(|| format!("Read policy {}", path.display()))?;
         let digest = sha256(&bytes);
-        let mut doc: Value = serde_json::from_slice(&bytes)
+        let mut doc: Value = rkaf_runtime::admission::parse_json_value_bytes(&bytes)
             .with_context(|| format!("Parse policy {}", path.display()))?;
         let wrapper = doc["@type"] == "rkaf:BehaviorTestCase";
         let payload = if wrapper {
@@ -134,7 +134,7 @@ impl Policy {
             .map(|path| {
                 let bytes =
                     fs::read(path).with_context(|| format!("Read selection {}", path.display()))?;
-                serde_json::from_slice::<PolicySelection>(&bytes)
+                rkaf_runtime::admission::parse_json_bytes::<PolicySelection>(&bytes)
                     .with_context(|| format!("Parse selection {}", path.display()))
             })
             .transpose()?;

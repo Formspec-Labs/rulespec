@@ -118,7 +118,7 @@ fn explicit_anchor(line: &str) -> Option<&str> {
 fn heading(line: &str) -> Option<&str> {
     let line = line.trim_start();
     let title = line.trim_start_matches('#');
-    ((1..=6).contains(&(line.len() - title.len())) && title.starts_with(' '))
+    ((1..=6).contains(&line.len().saturating_sub(title.len())) && title.starts_with(' '))
         .then(|| title.trim().trim_end_matches('#').trim_end())
         .filter(|title| !title.is_empty())
 }
@@ -134,11 +134,12 @@ fn anchored_passage(text: &str, anchor: &str) -> Option<String> {
             return None;
         }
         // Skip the anchor tag and any blank separator before its heading.
-        lines[index + 1..]
+        let after_anchor = index.saturating_add(1);
+        lines
+            .get(after_anchor..)?
             .iter()
             .position(|line| !line.trim().is_empty())?
-            + index
-            + 1
+            .saturating_add(after_anchor)
     } else {
         let mut headings = lines.iter().enumerate().filter(|(_, line)| {
             heading(line).is_some_and(|title| {
@@ -155,10 +156,14 @@ fn anchored_passage(text: &str, anchor: &str) -> Option<String> {
         }
         index
     };
-    let end = lines[start + 1..]
-        .iter()
-        .position(|line| heading(line).is_some() || explicit_anchor(line).is_some())
-        .map_or(lines.len(), |offset| start + offset + 1);
+    let after_start = start.saturating_add(1);
+    let end = lines
+        .get(after_start..)
+        .and_then(|tail| {
+            tail.iter()
+                .position(|line| heading(line).is_some() || explicit_anchor(line).is_some())
+        })
+        .map_or(lines.len(), |offset| after_start.saturating_add(offset));
     Some(lines[start..end].join("\n").trim_end().to_owned())
 }
 

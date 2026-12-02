@@ -9,8 +9,12 @@
 //!   1  one or more fixtures failed
 //!   2  setup error (file missing, parse failure, malformed test case)
 
+#![forbid(unsafe_code)]
+#![deny(clippy::arithmetic_side_effects)]
+// Rust guideline compliant 2026-02-21
+
 use clap::Parser;
-use rkaf_runtime::{Runtime, RuntimeError};
+use rkaf_runtime::{admission, Runtime, RuntimeError};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -52,7 +56,7 @@ struct FixtureVerdict {
 
 fn read_case(path: &Path) -> Result<Value, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))
+    admission::parse_test_case_bytes(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
 fn evaluate_one(path: &PathBuf) -> FixtureVerdict {
@@ -180,5 +184,55 @@ fn main() -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_temp(name: &str, body: &[u8]) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rkaf-behavior-validate-{name}-{}-{nanos}.jsonld",
+            std::process::id()
+        ));
+        std::fs::write(&path, body).expect("write temp fixture");
+        path
+    }
+
+    #[test]
+    fn cli_admission_rejects_duplicate_unknown_and_reserved_fields() {
+        for (label, body, expected_substr) in [
+            (
+                "dup",
+                br#"{"@type":"rkaf:BehaviorTestCase","rkaf:behaviorContract":"rkaf:CascadeClosureV1","rkaf:cascadeSeed":"A","rkaf:cascadeSeed":"B","rkaf:input":{"@graph":[]}}"#.as_slice(),
+                "duplicate JSON key",
+            ),
+            (
+                "unknown",
+                br#"{"@type":"rkaf:BehaviorTestCase","rkaf:behaviorContract":"rkaf:CascadeClosureV1","rkaf:cascadeSeed":"A","rkaf:input":{"@graph":[]},"unknownField":1}"#.as_slice(),
+                "unknownField",
+            ),
+            (
+                "reserved-null",
+                br#"{"@type":"rkaf:BehaviorTestCase","rkaf:behaviorContract":"rkaf:CascadeClosureV1","rkaf:cascadeSeed":"A","assessment_date":null,"rkaf:input":{"@graph":[]}}"#.as_slice(),
+                "assessment_date",
+            ),
+        ] {
+            let path = write_temp(label, body);
+            let verdict = evaluate_one(&path);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(verdict.result, "error", "case={label}");
+            let diag = verdict.diagnostic.unwrap_or_default();
+            assert!(
+                diag.contains(expected_substr),
+                "case={label} expected {expected_substr:?} in {diag:?}"
+            );
+        }
     }
 }
