@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from rulespec_artifacts import (
     MAX_DEPTH,
@@ -115,13 +116,17 @@ class BoundedJsonTests(unittest.TestCase):
                     self.assertIsInstance(err.exception, ValueError)
                     self.assertEqual(err.exception.issue.code, "invalid.root-syntax")
 
-        # Even without opt-in max_depth, extreme nesting never leaks RecursionError.
-        extreme = b"[" * 200_000 + b"]" * 200_000
-        for parser in (parse_canonical_json, parse_admitted_json):
-            with self.assertRaises(ArtifactVerificationError) as err:
-                parser(extreme)
-            self.assertEqual(err.exception.issue.code, "invalid.root-syntax")
-            self.assertIn("recursion limit", err.exception.issue.message)
+        # Even without opt-in max_depth, decoder RecursionError translates cleanly
+        # to ArtifactVerificationError on every CPython build regardless of stack budget.
+        with mock.patch(
+            "rulespec_artifacts._bounded_json.json.loads",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            for parser in (parse_canonical_json, parse_admitted_json):
+                with self.assertRaises(ArtifactVerificationError) as err:
+                    parser(b"[1]")
+                self.assertEqual(err.exception.issue.code, "invalid.root-syntax")
+                self.assertIn("recursion limit", err.exception.issue.message)
 
     def test_near_recursion_limit_never_leaks_recursion_error(self) -> None:
         deep = b"[" * 10_000 + b"]" * 10_000
@@ -213,16 +218,22 @@ class BoundedJsonTests(unittest.TestCase):
             self.assertEqual(bounded.code, "invalid.root-syntax")
             self.assertIn("JSON nesting exceeds 128 levels", bounded.issues[0].message)
 
-            # Default 1.0 verify still fails cleanly without leaking RecursionError.
+            # Shallow non-object root fails shape validation under default 1.0 verify.
+            (root / ROOT_OBJECT_KEY).write_bytes(b"[1]")
             default_res = verify_artifact(LocalMemberSource(root))
             self.assertIsNone(default_res.artifact)
             self.assertEqual(default_res.code, "invalid.schema")
 
-            (root / ROOT_OBJECT_KEY).write_bytes(b"[" * 200_000 + b"]" * 200_000)
-            extreme_res = verify_artifact(LocalMemberSource(root))
-            self.assertIsNone(extreme_res.artifact)
-            self.assertEqual(extreme_res.code, "invalid.root-syntax")
-            self.assertIn("recursion limit", extreme_res.issues[0].message)
+            # Simulated decoder RecursionError translates cleanly to invalid.root-syntax
+            # without depending on platform-specific CPython recursion budgets.
+            with mock.patch(
+                "rulespec_artifacts._bounded_json.json.loads",
+                side_effect=RecursionError("maximum recursion depth exceeded"),
+            ):
+                rec_res = verify_artifact(LocalMemberSource(root))
+            self.assertIsNone(rec_res.artifact)
+            self.assertEqual(rec_res.code, "invalid.root-syntax")
+            self.assertIn("recursion limit", rec_res.issues[0].message)
 
     def test_manifest_stream_refuses_deep_and_oversized_integer_entries(self) -> None:
         deep_manifest = b"[" + b"[" * (MAX_DEPTH + 5) + b"]" * (MAX_DEPTH + 5) + b"]"
