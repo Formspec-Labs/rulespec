@@ -48,25 +48,49 @@ def _too_deep(offset: int) -> str:
     return f"JSON nesting exceeds {MAX_DEPTH} levels at char {offset}"
 
 
+def _container_depth_delta(text: str) -> int:
+    """Return the net open-container depth after scanning a JSON prefix."""
+
+    depth = 0
+    for match in _STRUCTURE.finditer(text):
+        token = match.group()
+        if token in ("[", "{"):
+            depth += 1
+        elif token in ("]", "}"):
+            depth = max(depth - 1, 0)
+    return depth
+
+
 def _first_excess(
-    text: str, *, start: int = 0, single_value: bool = False
+    text: str,
+    *,
+    start: int = 0,
+    single_value: bool = False,
+    initial_depth: int = 0,
 ) -> int | None:
     """Return the character offset opening container ``MAX_DEPTH + 1``, if any.
 
     When ``single_value`` is true, inspect only the first JSON value beginning
-    at ``start`` (skipping leading JSON whitespace) and stop once that root
-    container closes. Non-container leading tokens have depth 0.
+    at ``start`` (skipping leading JSON whitespace) and stop once that value's
+    root container closes back to ``initial_depth``. ``initial_depth`` accounts
+    for enclosing containers already opened by a streaming caller.
     """
 
+    if initial_depth < 0:
+        raise ValueError("initial_depth must be non-negative")
     scan_start = start
     if single_value:
         length = len(text)
         while scan_start < length and text[scan_start] in _WHITESPACE:
             scan_start += 1
+        if initial_depth > MAX_DEPTH:
+            return scan_start
         if scan_start >= length or text[scan_start] not in ("[", "{"):
             return None
+    elif initial_depth > MAX_DEPTH:
+        return scan_start
 
-    depth = 0
+    depth = initial_depth
     opened = False
     for match in _STRUCTURE.finditer(text, scan_start):
         token = match.group()
@@ -77,7 +101,7 @@ def _first_excess(
                 return match.start()
         elif token in ("]", "}"):
             depth = max(depth - 1, 0)
-            if single_value and opened and depth == 0:
+            if single_value and opened and depth == initial_depth:
                 return None
     return None
 

@@ -32,6 +32,7 @@ from ._bounded_json import (
     MAX_DEPTH,
     MAX_INTEGER_DIGITS,
     JsonBoundError,
+    _container_depth_delta,
     _first_excess,
     _parse_int as _parse_bounded_int,
     _too_deep,
@@ -262,7 +263,7 @@ def _utf16_sort_key(value: str) -> bytes:
         )
 
 
-def _canonical_json_parts(value: Any, *, path: str) -> bytes:
+def _canonical_json_parts(value: Any, *, path: str, depth: int = 0) -> bytes:
     if value is None:
         return b"null"
     if value is True:
@@ -278,22 +279,36 @@ def _canonical_json_parts(value: Any, *, path: str) -> bytes:
     if isinstance(value, str):
         return _string_bytes(value, path=path)
     if isinstance(value, (list, tuple)):
+        next_depth = depth + 1
+        if next_depth > MAX_DEPTH:
+            _fail(
+                "invalid.root-syntax",
+                path,
+                f"JSON nesting exceeds {MAX_DEPTH} levels",
+            )
         return (
             b"["
             + b",".join(
-                _canonical_json_parts(item, path=f"{path}/{index}")
+                _canonical_json_parts(item, path=f"{path}/{index}", depth=next_depth)
                 for index, item in enumerate(value)
             )
             + b"]"
         )
     if isinstance(value, Mapping):
+        next_depth = depth + 1
+        if next_depth > MAX_DEPTH:
+            _fail(
+                "invalid.root-syntax",
+                path,
+                f"JSON nesting exceeds {MAX_DEPTH} levels",
+            )
         keys = list(value)
         if any(not isinstance(key, str) for key in keys):
             _fail("invalid.root-syntax", path, "object key is not text")
         fields = (
             _string_bytes(key, path=f"{path}/key")
             + b":"
-            + _canonical_json_parts(value[key], path=f"{path}/{key}")
+            + _canonical_json_parts(value[key], path=f"{path}/{key}", depth=next_depth)
             for key in sorted(keys, key=_utf16_sort_key)
         )
         return b"{" + b",".join(fields) + b"}"
@@ -303,7 +318,14 @@ def _canonical_json_parts(value: Any, *, path: str) -> bytes:
 def canonical_json_bytes(value: Any) -> bytes:
     """Encode identity-bearing data with the artifact canonical JSON profile."""
 
-    return _canonical_json_parts(value, path="$")
+    try:
+        return _canonical_json_parts(value, path="$", depth=0)
+    except RecursionError:
+        _fail(
+            "invalid.root-syntax",
+            "$",
+            "JSON nesting exhausted the interpreter's recursion limit",
+        )
 
 
 def sha256_digest(value: bytes | Any) -> str:
@@ -553,6 +575,12 @@ def parse_admitted_json(
         _fail(code, path, error.issue.message)
     except JsonBoundError as error:
         _fail(code, path, str(error))
+    except RecursionError:
+        _fail(
+            code,
+            path,
+            "JSON nesting exhausted the interpreter's recursion limit",
+        )
     except (UnicodeError, json.JSONDecodeError, ValueError) as error:
         _fail(code, path, f"invalid JSON: {error}")
 
@@ -2083,6 +2111,7 @@ class _CanonicalArrayStream:
                     self._path,
                     "member manifest has no members array",
                 )
+            enclosing_depth = _container_depth_delta(expected_prefix) + 1
             position += 1
             first = True
             while True:
@@ -2110,7 +2139,12 @@ class _CanonicalArrayStream:
                         pass
                 start = position
                 while True:
-                    excess = _first_excess(buffer, start=position, single_value=True)
+                    excess = _first_excess(
+                        buffer,
+                        start=position,
+                        single_value=True,
+                        initial_depth=enclosing_depth,
+                    )
                     if excess is not None:
                         _fail("invalid.manifest", self._path, _too_deep(excess))
                     try:
@@ -2136,7 +2170,9 @@ class _CanonicalArrayStream:
                     break
                 raw_value = buffer[start:end]
                 try:
-                    expected = canonical_json_bytes(value).decode("utf-8")
+                    expected = _canonical_json_parts(
+                        value, path=self._path, depth=enclosing_depth
+                    ).decode("utf-8")
                 except ArtifactVerificationError as error:
                     _fail("invalid.manifest", self._path, error.issue.message)
                 except RecursionError:

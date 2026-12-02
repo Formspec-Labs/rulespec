@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import rulespec_artifacts as package
 from rulespec_artifacts import (
     MAX_DEPTH,
     MAX_INTEGER_DIGITS,
@@ -15,8 +16,12 @@ from rulespec_artifacts import (
     ArtifactVerificationError,
     JsonBoundError,
     LocalMemberSource,
+    Producer,
+    build_artifact_root,
+    canonical_json_bytes,
     parse_admitted_json,
     parse_canonical_json,
+    stamp_root,
     verify_artifact,
 )
 from rulespec_artifacts._artifact import _CanonicalArrayStream
@@ -195,6 +200,98 @@ class BoundedJsonTests(unittest.TestCase):
             list(int_stream)
         self.assertEqual(int_err.exception.issue.code, "invalid.manifest")
         self.assertIn(f"{MAX_INTEGER_DIGITS + 1} digits", int_err.exception.issue.message)
+
+    def test_canonical_encoder_and_reader_share_exact_depth_boundary(self) -> None:
+        nested_ok: object = 0
+        for _ in range(MAX_DEPTH):
+            nested_ok = [nested_ok]
+        encoded = canonical_json_bytes(nested_ok)
+        self.assertEqual(parse_canonical_json(encoded), nested_ok)
+
+        nested_deep = [nested_ok]  # MAX_DEPTH + 1 containers
+        with self.assertRaises(ArtifactVerificationError) as enc_err:
+            canonical_json_bytes(nested_deep)
+        self.assertEqual(enc_err.exception.issue.code, "invalid.root-syntax")
+        self.assertIn(f"JSON nesting exceeds {MAX_DEPTH} levels", enc_err.exception.issue.message)
+
+        raw_deep = b"[" + encoded + b"]"
+        with self.assertRaises(ArtifactVerificationError) as dec_err:
+            parse_canonical_json(raw_deep)
+        self.assertEqual(dec_err.exception.issue.code, "invalid.root-syntax")
+
+    def test_build_stamp_verify_round_trip_at_exact_depth_boundary(self) -> None:
+        producer = Producer(
+            "test-product",
+            "git:https://example.test/product@" + "1" * 40,
+            "urn:test:verifier",
+            "1",
+            f"pkg:pypi/rulespec-artifacts@{package.__version__}?checksum=sha256:" + "2" * 64,
+        )
+        # Root object (1) -> spec object (2) -> payload nested MAX_DEPTH - 2 lists = MAX_DEPTH total.
+        at_limit: object = 1
+        for _ in range(MAX_DEPTH - 2):
+            at_limit = [at_limit]
+        root_doc = stamp_root(
+            build_artifact_root(
+                kind="unknown-test-kind",
+                spec={"payload": at_limit},
+                producer=producer,
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root_dir = Path(tmpdir)
+            (root_dir / ROOT_OBJECT_KEY).write_bytes(canonical_json_bytes(root_doc))
+            result = verify_artifact(LocalMemberSource(root_dir))
+            self.assertIsNotNone(result.artifact)
+            self.assertEqual(result.artifact.root, root_doc)
+
+        # Adding one more container (MAX_DEPTH + 1 total) fails symmetrically at build/stamp time.
+        over_limit = [at_limit]
+        with self.assertRaises(ArtifactVerificationError) as err:
+            build_artifact_root(
+                kind="unknown-test-kind",
+                spec={"payload": over_limit},
+                producer=producer,
+            )
+        self.assertEqual(err.exception.issue.code, "invalid.root-syntax")
+        self.assertIn(f"JSON nesting exceeds {MAX_DEPTH} levels", err.exception.issue.message)
+
+    def test_manifest_stream_matches_whole_document_depth_boundary(self) -> None:
+        prefix = b'{"format":"spicy-artifact-members","members":'
+        suffix = b"}"
+        # Enclosing document object (1) + members array (2) leaves MAX_DEPTH - 2 containers for entry.
+        entry_ok_bytes = b"[" * (MAX_DEPTH - 2) + b"]" * (MAX_DEPTH - 2)
+        doc_ok = prefix + b"[" + entry_ok_bytes + b"]" + suffix
+        whole_ok = parse_canonical_json(doc_ok)
+        stream_ok = _CanonicalArrayStream(
+            io.BytesIO(doc_ok),
+            path="manifests/all.json",
+            byte_limit=1024 * 1024,
+            byte_limit_code="invalid.limit",
+            prefix=prefix,
+            suffix=suffix,
+            chunk_bytes=64,
+        )
+        self.assertEqual(list(stream_ok), whole_ok["members"])
+
+        # One additional container pushes whole document AND stream past MAX_DEPTH simultaneously.
+        entry_deep_bytes = b"[" * (MAX_DEPTH - 1) + b"]" * (MAX_DEPTH - 1)
+        doc_deep = prefix + b"[" + entry_deep_bytes + b"]" + suffix
+        with self.assertRaises(ArtifactVerificationError):
+            parse_canonical_json(doc_deep)
+        stream_deep = _CanonicalArrayStream(
+            io.BytesIO(doc_deep),
+            path="manifests/all.json",
+            byte_limit=1024 * 1024,
+            byte_limit_code="invalid.limit",
+            prefix=prefix,
+            suffix=suffix,
+            chunk_bytes=64,
+        )
+        with self.assertRaises(ArtifactVerificationError) as stream_err:
+            list(stream_deep)
+        self.assertEqual(stream_err.exception.issue.code, "invalid.manifest")
+        self.assertIn(f"JSON nesting exceeds {MAX_DEPTH} levels", stream_err.exception.issue.message)
 
 
 if __name__ == "__main__":
