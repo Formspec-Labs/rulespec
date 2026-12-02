@@ -263,69 +263,135 @@ def _utf16_sort_key(value: str) -> bytes:
         )
 
 
-def _canonical_json_parts(value: Any, *, path: str, depth: int = 0) -> bytes:
-    if value is None:
-        return b"null"
-    if value is True:
-        return b"true"
-    if value is False:
-        return b"false"
-    if isinstance(value, int):
-        if not -JSON_SAFE_INTEGER_MAX <= value <= JSON_SAFE_INTEGER_MAX:
-            _fail("invalid.root-syntax", path, "integer is outside the JSON safe range")
-        return str(value).encode("ascii")
-    if isinstance(value, float):
-        _fail("invalid.root-syntax", path, "binary floating-point values are forbidden")
-    if isinstance(value, str):
-        return _string_bytes(value, path=path)
-    if isinstance(value, (list, tuple)):
-        next_depth = depth + 1
-        if next_depth > MAX_DEPTH:
+def _canonical_json_parts(
+    value: Any,
+    *,
+    path: str,
+    depth: int = 0,
+    max_depth: int | None = None,
+) -> bytes:
+    """Iteratively encode ``value`` into canonical JSON bytes without Python stack recursion."""
+
+    if max_depth is not None and (
+        isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1
+    ):
+        raise ValueError("max_depth must be a positive integer or None")
+
+    # Stack frames:
+    #   ("value", obj, path, depth)
+    #   ("raw", bytes_chunk)
+    #   ("exit", container_id)
+    out: list[bytes] = []
+    stack: list[tuple[Any, ...]] = [("value", value, path, depth)]
+    active_ids: set[int] = set()
+
+    while stack:
+        frame = stack.pop()
+        tag = frame[0]
+        if tag == "raw":
+            out.append(frame[1])
+            continue
+        if tag == "exit":
+            active_ids.discard(frame[1])
+            continue
+
+        _, current, cur_path, cur_depth = frame
+        if current is None:
+            out.append(b"null")
+        elif current is True:
+            out.append(b"true")
+        elif current is False:
+            out.append(b"false")
+        elif isinstance(current, int):
+            if not -JSON_SAFE_INTEGER_MAX <= current <= JSON_SAFE_INTEGER_MAX:
+                _fail(
+                    "invalid.root-syntax",
+                    cur_path,
+                    "integer is outside the JSON safe range",
+                )
+            out.append(str(current).encode("ascii"))
+        elif isinstance(current, float):
             _fail(
                 "invalid.root-syntax",
-                path,
-                f"JSON nesting exceeds {MAX_DEPTH} levels",
+                cur_path,
+                "binary floating-point values are forbidden",
             )
-        return (
-            b"["
-            + b",".join(
-                _canonical_json_parts(item, path=f"{path}/{index}", depth=next_depth)
-                for index, item in enumerate(value)
-            )
-            + b"]"
-        )
-    if isinstance(value, Mapping):
-        next_depth = depth + 1
-        if next_depth > MAX_DEPTH:
+        elif isinstance(current, str):
+            out.append(_string_bytes(current, path=cur_path))
+        elif isinstance(current, (list, tuple)):
+            next_depth = cur_depth + 1
+            if max_depth is not None and next_depth > max_depth:
+                _fail(
+                    "invalid.root-syntax",
+                    cur_path,
+                    f"JSON nesting exceeds {max_depth} levels",
+                )
+            obj_id = id(current)
+            if obj_id in active_ids:
+                _fail(
+                    "invalid.root-syntax",
+                    cur_path,
+                    "circular JSON reference is forbidden",
+                )
+            active_ids.add(obj_id)
+            out.append(b"[")
+            stack.append(("exit", obj_id))
+            stack.append(("raw", b"]"))
+            for index in range(len(current) - 1, -1, -1):
+                stack.append(("value", current[index], f"{cur_path}/{index}", next_depth))
+                if index > 0:
+                    stack.append(("raw", b","))
+        elif isinstance(current, Mapping):
+            next_depth = cur_depth + 1
+            if max_depth is not None and next_depth > max_depth:
+                _fail(
+                    "invalid.root-syntax",
+                    cur_path,
+                    f"JSON nesting exceeds {max_depth} levels",
+                )
+            obj_id = id(current)
+            if obj_id in active_ids:
+                _fail(
+                    "invalid.root-syntax",
+                    cur_path,
+                    "circular JSON reference is forbidden",
+                )
+            keys = list(current)
+            if any(not isinstance(key, str) for key in keys):
+                _fail("invalid.root-syntax", cur_path, "object key is not text")
+            sorted_keys = sorted(keys, key=_utf16_sort_key)
+            active_ids.add(obj_id)
+            out.append(b"{")
+            stack.append(("exit", obj_id))
+            stack.append(("raw", b"}"))
+            for index in range(len(sorted_keys) - 1, -1, -1):
+                key = sorted_keys[index]
+                stack.append(("value", current[key], f"{cur_path}/{key}", next_depth))
+                stack.append(("raw", _string_bytes(key, path=f"{cur_path}/key") + b":"))
+                if index > 0:
+                    stack.append(("raw", b","))
+        else:
             _fail(
                 "invalid.root-syntax",
-                path,
-                f"JSON nesting exceeds {MAX_DEPTH} levels",
+                cur_path,
+                f"unsupported JSON value {type(current).__name__}",
             )
-        keys = list(value)
-        if any(not isinstance(key, str) for key in keys):
-            _fail("invalid.root-syntax", path, "object key is not text")
-        fields = (
-            _string_bytes(key, path=f"{path}/key")
-            + b":"
-            + _canonical_json_parts(value[key], path=f"{path}/{key}", depth=next_depth)
-            for key in sorted(keys, key=_utf16_sort_key)
-        )
-        return b"{" + b",".join(fields) + b"}"
-    _fail("invalid.root-syntax", path, f"unsupported JSON value {type(value).__name__}")
+    return b"".join(out)
 
 
-def canonical_json_bytes(value: Any) -> bytes:
-    """Encode identity-bearing data with the artifact canonical JSON profile."""
+def canonical_json_bytes(
+    value: Any,
+    *,
+    max_depth: int | None = None,
+) -> bytes:
+    """Encode identity-bearing data with the artifact canonical JSON profile.
 
-    try:
-        return _canonical_json_parts(value, path="$", depth=0)
-    except RecursionError:
-        _fail(
-            "invalid.root-syntax",
-            "$",
-            "JSON nesting exhausted the interpreter's recursion limit",
-        )
+    Defaults to ``max_depth=None`` to preserve the complete Platform Artifacts
+    1.0 admitted value domain; pass ``max_depth=MAX_DEPTH`` (or another
+    positive ceiling) for opt-in bounded encoding.
+    """
+
+    return _canonical_json_parts(value, path="$", depth=0, max_depth=max_depth)
 
 
 def sha256_digest(value: bytes | Any) -> str:
@@ -498,9 +564,19 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def parse_canonical_json(
-    raw: bytes, *, path: str = "$", code: str = "invalid.root-syntax"
+    raw: bytes,
+    *,
+    path: str = "$",
+    code: str = "invalid.root-syntax",
+    max_depth: int | None = None,
 ) -> Any:
     """Parse byte-exact canonical JSON.
+
+    Defaults to ``max_depth=None`` so format-1.0 canonical values remain
+    admitted without breaking prior roots, while still enforcing
+    ``MAX_INTEGER_DIGITS`` and containing decoder ``RecursionError`` failures.
+    Pass ``max_depth=MAX_DEPTH`` (or another positive integer) for opt-in
+    fixed-depth admission.
 
     Raises:
         ArtifactVerificationError: The bytes are invalid, exceed the JSON
@@ -515,8 +591,9 @@ def parse_canonical_json(
             object_pairs_hook=_reject_duplicate_keys,
             parse_float=_reject_float,
             parse_constant=_reject_constant,
+            max_depth=max_depth,
         )
-        encoded = canonical_json_bytes(value)
+        encoded = canonical_json_bytes(value, max_depth=max_depth)
     except ArtifactVerificationError as error:
         if error.issue.code == code and error.issue.path == path:
             raise
@@ -537,14 +614,18 @@ def parse_canonical_json(
 
 
 def parse_admitted_json(
-    raw: bytes, *, path: str = "$", code: str = "invalid.root-syntax"
+    raw: bytes,
+    *,
+    path: str = "$",
+    code: str = "invalid.root-syntax",
+    max_depth: int | None = None,
 ) -> Any:
     """Parse one row of an artifact whose member digest has already been checked.
 
     Same refusals as :func:`parse_canonical_json` at parse time -- byte order
-    mark, invalid UTF-8, bounded nesting depth and integer width, duplicate
-    keys, floats, and the JSON constants -- but it does not re-encode the
-    parsed value to prove the bytes were canonical.
+    mark, invalid UTF-8, fixed integer-digit bound, optional nesting depth
+    bound, duplicate keys, floats, and the JSON constants -- but it does not
+    re-encode the parsed value to prove the bytes were canonical.
 
     That proof belongs to the build gate. Admission has already streamed this
     member, hashed it, and refused it unless the bytes matched the digest the
@@ -568,6 +649,7 @@ def parse_admitted_json(
             object_pairs_hook=_reject_duplicate_keys,
             parse_float=_reject_float,
             parse_constant=_reject_constant,
+            max_depth=max_depth,
         )
     except ArtifactVerificationError as error:
         if error.issue.code == code and error.issue.path == path:
@@ -2037,6 +2119,7 @@ class _CanonicalArrayStream:
         chunk_bytes: int,
         prefix: bytes = b"",
         suffix: bytes = b"",
+        max_depth: int | None = MAX_DEPTH,
     ) -> None:
         self._stream = stream
         self._path = path
@@ -2045,6 +2128,7 @@ class _CanonicalArrayStream:
         self._chunk_bytes = chunk_bytes
         self._prefix = prefix
         self._suffix = suffix
+        self._max_depth = max_depth
         self.byte_size = 0
         self.sha256 = ""
 
@@ -2139,14 +2223,20 @@ class _CanonicalArrayStream:
                         pass
                 start = position
                 while True:
-                    excess = _first_excess(
-                        buffer,
-                        start=position,
-                        single_value=True,
-                        initial_depth=enclosing_depth,
-                    )
-                    if excess is not None:
-                        _fail("invalid.manifest", self._path, _too_deep(excess))
+                    if self._max_depth is not None:
+                        excess = _first_excess(
+                            buffer,
+                            start=position,
+                            single_value=True,
+                            initial_depth=enclosing_depth,
+                            max_depth=self._max_depth,
+                        )
+                        if excess is not None:
+                            _fail(
+                                "invalid.manifest",
+                                self._path,
+                                _too_deep(excess, self._max_depth),
+                            )
                     try:
                         value, end = decoder.raw_decode(buffer, position)
                     except ArtifactVerificationError as error:
@@ -2171,7 +2261,10 @@ class _CanonicalArrayStream:
                 raw_value = buffer[start:end]
                 try:
                     expected = _canonical_json_parts(
-                        value, path=self._path, depth=enclosing_depth
+                        value,
+                        path=self._path,
+                        depth=enclosing_depth,
+                        max_depth=self._max_depth,
                     ).decode("utf-8")
                 except ArtifactVerificationError as error:
                     _fail("invalid.manifest", self._path, error.issue.message)
@@ -2913,6 +3006,7 @@ def _admit(
     expected_pin: ArtifactPin | None,
     root_byte_limit: int,
     manifest_byte_limit: int,
+    max_depth: int | None = None,
 ) -> VerifiedArtifact:
     root_raw = _read_bounded(
         source,
@@ -2920,7 +3014,7 @@ def _admit(
         byte_limit=root_byte_limit,
         code="invalid.root-syntax",
     )
-    root = parse_canonical_json(root_raw)
+    root = parse_canonical_json(root_raw, max_depth=max_depth)
     if not isinstance(root, Mapping):
         _fail("invalid.schema", "$", "artifact root must be an object")
     inputs, manifest_references = _validate_root(root)
@@ -3061,11 +3155,15 @@ def verify_artifact(
     manifest_byte_limit: int = DEFAULT_MANIFEST_BYTE_LIMIT,
     semantic_verifier: SemanticVerifier | None = None,
     scratch_directory: Path | None = None,
+    max_depth: int | None = None,
 ) -> VerificationResult:
     """Verify one artifact without choosing its storage implementation.
 
     ``scratch_directory`` is retained for API compatibility with existing
     callers and is unused now that admission indexes membership in memory.
+    ``max_depth`` defaults to ``None`` to preserve format-1.0 compatibility;
+    pass ``max_depth=MAX_DEPTH`` (or another positive integer) for opt-in
+    fixed-depth enforcement on ``artifact.json``.
     """
 
     del scratch_directory
@@ -3076,6 +3174,7 @@ def verify_artifact(
             expected_pin=expected_pin,
             root_byte_limit=root_byte_limit,
             manifest_byte_limit=manifest_byte_limit,
+            max_depth=max_depth,
         )
         if semantic_verifier is not None:
             semantic_verifier(artifact, source)
@@ -3093,11 +3192,15 @@ def admit_artifact(
     manifest_byte_limit: int = DEFAULT_MANIFEST_BYTE_LIMIT,
     semantic_verifier: SemanticVerifier | None = None,
     scratch_directory: Path | None = None,
+    max_depth: int | None = None,
 ) -> VerifiedArtifact:
     """Verify one artifact and raise its deterministic issue on refusal.
 
     ``scratch_directory`` is retained for API compatibility with existing
     callers and is unused now that admission indexes membership in memory.
+    ``max_depth`` defaults to ``None`` to preserve format-1.0 compatibility;
+    pass ``max_depth=MAX_DEPTH`` (or another positive integer) for opt-in
+    fixed-depth enforcement on ``artifact.json``.
 
     Raises:
         ArtifactVerificationError: Structural or identity verification fails.
@@ -3110,6 +3213,7 @@ def admit_artifact(
         expected_pin=expected_pin,
         root_byte_limit=root_byte_limit,
         manifest_byte_limit=manifest_byte_limit,
+        max_depth=max_depth,
     )
     if semantic_verifier is not None:
         semantic_verifier(artifact, source)

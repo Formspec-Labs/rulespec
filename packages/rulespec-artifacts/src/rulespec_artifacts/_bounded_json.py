@@ -44,8 +44,14 @@ class JsonBoundError(ValueError):
     """Raised when JSON input exceeds the nesting or integer-digit bound."""
 
 
-def _too_deep(offset: int) -> str:
-    return f"JSON nesting exceeds {MAX_DEPTH} levels at char {offset}"
+def _too_deep(offset: int, max_depth: int = MAX_DEPTH) -> str:
+    return f"JSON nesting exceeds {max_depth} levels at char {offset}"
+
+
+def _validate_max_depth(max_depth: int) -> int:
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+        raise ValueError("max_depth must be a positive integer")
+    return max_depth
 
 
 def _container_depth_delta(text: str) -> int:
@@ -67,8 +73,9 @@ def _first_excess(
     start: int = 0,
     single_value: bool = False,
     initial_depth: int = 0,
+    max_depth: int = MAX_DEPTH,
 ) -> int | None:
-    """Return the character offset opening container ``MAX_DEPTH + 1``, if any.
+    """Return the character offset opening container ``max_depth + 1``, if any.
 
     When ``single_value`` is true, inspect only the first JSON value beginning
     at ``start`` (skipping leading JSON whitespace) and stop once that value's
@@ -76,6 +83,7 @@ def _first_excess(
     for enclosing containers already opened by a streaming caller.
     """
 
+    limit = _validate_max_depth(max_depth)
     if initial_depth < 0:
         raise ValueError("initial_depth must be non-negative")
     scan_start = start
@@ -83,11 +91,11 @@ def _first_excess(
         length = len(text)
         while scan_start < length and text[scan_start] in _WHITESPACE:
             scan_start += 1
-        if initial_depth > MAX_DEPTH:
+        if initial_depth > limit:
             return scan_start
         if scan_start >= length or text[scan_start] not in ("[", "{"):
             return None
-    elif initial_depth > MAX_DEPTH:
+    elif initial_depth > limit:
         return scan_start
 
     depth = initial_depth
@@ -97,7 +105,7 @@ def _first_excess(
         if token in ("[", "{"):
             opened = True
             depth += 1
-            if depth > MAX_DEPTH:
+            if depth > limit:
                 return match.start()
         elif token in ("]", "}"):
             depth = max(depth - 1, 0)
@@ -128,18 +136,22 @@ def loads(
     object_pairs_hook: Callable[[list[tuple[str, Any]]], Any] | None = None,
     parse_float: Callable[[str], Any] | None = None,
     parse_constant: Callable[[str], Any] | None = None,
+    max_depth: int | None = MAX_DEPTH,
 ) -> Any:
-    """Decode JSON ``text`` under fixed ``MAX_DEPTH`` and ``MAX_INTEGER_DIGITS``.
+    """Decode JSON ``text`` under fixed ``MAX_INTEGER_DIGITS`` and optional ``max_depth``.
 
-    Performs an iterative pre-parse depth scan before invoking ``json.loads``,
-    enforces ``MAX_INTEGER_DIGITS`` via ``parse_int``, and converts any
-    residual ``RecursionError`` (for example, when called near the interpreter's
-    stack limit) into :class:`JsonBoundError`.
+    When ``max_depth`` is an integer (default :data:`MAX_DEPTH`), performs an
+    iterative pre-parse depth scan before invoking ``json.loads``. When
+    ``max_depth`` is ``None``, preserves unbounded format-1.0 compatibility
+    while still enforcing ``MAX_INTEGER_DIGITS`` and converting any
+    ``RecursionError`` into :class:`JsonBoundError`.
     """
 
-    excess = _first_excess(text)
-    if excess is not None:
-        raise JsonBoundError(_too_deep(excess))
+    if max_depth is not None:
+        limit = _validate_max_depth(max_depth)
+        excess = _first_excess(text, max_depth=limit)
+        if excess is not None:
+            raise JsonBoundError(_too_deep(excess, limit))
     try:
         return json.loads(
             text,
