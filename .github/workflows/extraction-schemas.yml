@@ -44,5 +44,5 @@ jobs:
               --out "compiled/json-schema/core/$(basename "$source" .cue).schema.json"
           done
           python -m pip install -e packages/rulespec-artifacts -e . -e packages/rulespec-projection -e packages/rulespec-extrapolator pytest
-      - name: Check generated profile validation
-        run: python -m pytest tools/test_extraction_schemas.py packages/rulespec-extrapolator/tests/test_schemas.py
+      - name: Check generated profile validation and verifier benchmark
+        run: python -m pytest tools/test_extraction_schemas.py packages/rulespec-extrapolator/tests/test_schemas.py packages/rulespec-extrapolator/tests/test_verifier_benchmark.py

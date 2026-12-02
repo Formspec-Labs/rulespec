@@ -25,12 +25,13 @@ import re
 from statistics import mean
 from typing import Any
 
-from .judge import model_family
+from .judge import JudgeCall, model_family
 from .mutator import (
     GENERIC_LOCATOR_FIELDS,
     Locator,
     canonical_json_sha256,
     compute_suite_sha256,
+    text_sha256,
 )
 
 VERIFIER_BOARD_SCHEMA = "rulespec-verifier-board/1"
@@ -230,7 +231,7 @@ def localize(
     if isinstance(index, int) and not isinstance(index, bool):
         if collection:
             identity_tokens.append(f"{collection}[{index}]")
-        if collection == "accepted":
+        if collection in {"accepted", "claims"}:
             identity_tokens.append(f"C{index:04d}")
     for token in identity_tokens:
         if _whole_token_match(corpus, token):
@@ -269,6 +270,109 @@ def build_runner_identity_sha256(identity: dict[str, Any]) -> str:
     return canonical_json_sha256(identity)
 
 
+def judge_call_to_run_row(
+    case: dict[str, Any],
+    call: JudgeCall,
+    *,
+    kind_scores: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Convert a ``JudgeCall`` and suite case into a ``build_verifier_run`` row.
+
+    Any failed ``JudgeCall`` — including both primary and escalation safety
+    refusals — becomes a fail-closed ``verdict="error"`` row carrying
+    ``error_type`` and no numeric score so refusals are always counted and
+    never silently treated as passes.
+    """
+    if not isinstance(case, dict):
+        raise VerifierBoardError("case must be a JSON object")
+    case_id = case.get("case_id")
+    provision_sha = case.get("provision_sha256")
+    artifact_sha = case.get("artifact_sha256")
+    if (
+        not isinstance(case_id, str)
+        or not case_id
+        or not isinstance(provision_sha, str)
+        or len(provision_sha) != 64
+        or not isinstance(artifact_sha, str)
+        or len(artifact_sha) != 64
+    ):
+        raise VerifierBoardError("case is missing valid case_id or content digests")
+
+    if call.provision_window and text_sha256(call.provision_window) != provision_sha:
+        raise VerifierBoardError(
+            f"judge call provision_window digest disagrees with case {case_id!r}"
+        )
+
+    if not call.ok or call.payload is None:
+        return {
+            "case_id": case_id,
+            "provision_sha256": provision_sha,
+            "artifact_sha256": artifact_sha,
+            "verdict": "error",
+            "error_type": call.error.type if call.error is not None else "unknown",
+            "error_message": (
+                call.error.message if call.error is not None else "judge call failed"
+            ),
+            "model": call.model,
+            "escalated": bool(call.escalated),
+        }
+
+    payload = call.payload
+    verdict = payload.get("verdict")
+    if verdict not in {"pass", "flag"}:
+        raise VerifierBoardError(
+            f"judge call for {case_id!r} produced invalid verdict {verdict!r}"
+        )
+    findings = payload.get("findings") or []
+    if not isinstance(findings, list):
+        raise VerifierBoardError(
+            f"judge call for {case_id!r} findings must be a list"
+        )
+
+    if "verdict_score" in payload and payload["verdict_score"] is not None:
+        verdict_score = _validate_unit_score(
+            payload["verdict_score"], f"judge call {case_id!r} verdict_score"
+        )
+    elif "confidence" in payload and payload["confidence"] is not None:
+        conf = _validate_unit_score(
+            payload["confidence"], f"judge call {case_id!r} confidence"
+        )
+        verdict_score = (
+            round(0.5 + 0.5 * conf, 6)
+            if verdict == "flag"
+            else round(0.5 * (1.0 - conf), 6)
+        )
+    else:
+        raise VerifierBoardError(
+            f"judge call for {case_id!r} must include verdict_score or confidence"
+        )
+
+    row: dict[str, Any] = {
+        "case_id": case_id,
+        "provision_sha256": provision_sha,
+        "artifact_sha256": artifact_sha,
+        "verdict": verdict,
+        "verdict_score": verdict_score,
+        "findings": list(findings),
+        "coerced_verdict": bool(call.coerced_verdict),
+        "model": call.model,
+        "escalated": bool(call.escalated),
+    }
+    resolved_kind_scores = (
+        kind_scores
+        if kind_scores is not None
+        else payload.get("kind_scores")
+        if isinstance(payload.get("kind_scores"), dict)
+        else None
+    )
+    if resolved_kind_scores is not None:
+        row["kind_scores"] = {
+            str(k): _validate_unit_score(v, f"judge call {case_id!r} kind_scores[{k!r}]")
+            for k, v in resolved_kind_scores.items()
+        }
+    return row
+
+
 def build_verifier_run(
     *,
     runner_name: str,
@@ -300,6 +404,45 @@ def build_verifier_run(
     }
 
 
+def _validate_suite_locator(
+    loc: Any,
+    *,
+    role: str,
+    defect_kind: str,
+    label: str,
+    pos: int,
+) -> None:
+    if role == "control":
+        if loc is not None:
+            raise VerifierBoardError(
+                f"{label} control case_identities[{pos}] must have locator=None"
+            )
+        return
+    if not isinstance(loc, dict):
+        raise VerifierBoardError(
+            f"{label} defective case_identities[{pos}] is missing a verified locator object"
+        )
+    index = loc.get("index")
+    if (
+        not isinstance(loc.get("collection"), str)
+        or not loc["collection"]
+        or isinstance(index, bool)
+        or not isinstance(index, int)
+        or index < 0
+        or not isinstance(loc.get("target_id"), str)
+        or not loc["target_id"]
+        or not isinstance(loc.get("field_path"), str)
+        or not loc["field_path"]
+        or loc.get("kind") != defect_kind
+        or "original" not in loc
+        or "mutated" not in loc
+        or not isinstance(loc.get("is_generic_field"), bool)
+    ):
+        raise VerifierBoardError(
+            f"{label} defective case_identities[{pos}] has malformed locator"
+        )
+
+
 def _verify_suite_block(suite_block: Any, label: str) -> dict[str, Any]:
     if not isinstance(suite_block, dict):
         raise VerifierBoardError(f"{label} is missing a suite object")
@@ -329,6 +472,13 @@ def _verify_suite_block(suite_block: Any, label: str) -> dict[str, Any]:
             raise VerifierBoardError(
                 f"{label} has malformed case_identities[{pos}]"
             )
+        _validate_suite_locator(
+            ci.get("locator"),
+            role=ci["role"],
+            defect_kind=ci["defect_kind"],
+            label=label,
+            pos=pos,
+        )
         pair_key = (ci["pair_id"], ci["role"])
         if pair_key in pair_roles:
             raise VerifierBoardError(
@@ -393,11 +543,19 @@ def fold_verifier_board(
             raise VerifierBoardError(f"malformed or duplicate case_id in suite: {cid!r}")
         case_by_id[cid] = ci
 
-    locator_by_case_id: dict[str, dict[str, Any]] = {}
     if suite is not None and isinstance(suite.get("cases"), list):
         for case_obj in suite["cases"]:
-            if isinstance(case_obj, dict) and case_obj.get("locator") is not None:
-                locator_by_case_id[case_obj["case_id"]] = case_obj["locator"]
+            if not isinstance(case_obj, dict):
+                raise VerifierBoardError("reference suite cases entry must be a JSON object")
+            cid = case_obj.get("case_id")
+            if cid not in case_by_id:
+                raise VerifierBoardError(
+                    f"reference suite cases contains unknown case_id {cid!r}"
+                )
+            if case_obj.get("locator") != case_by_id[cid]["locator"]:
+                raise VerifierBoardError(
+                    f"reference suite cases[{cid!r}] locator disagrees with verified case_identities"
+                )
 
     seen_runner_names: set[str] = set()
     seen_identity_digests: dict[str, str] = {}
@@ -558,11 +716,9 @@ def fold_verifier_board(
                 per_kind_verdict_def[kind].append(verdict_score)
                 if verdict == "flag":
                     defective_flags += 1
-                loc = (
-                    locator_by_case_id[cid]
-                    if cid in locator_by_case_id
-                    else row.get("locator")
-                )
+                # Compute localization strictly from the digest-bound suite
+                # identity locator; never trust a runner-supplied row locator.
+                loc = ci["locator"]
                 if loc is not None:
                     localized_total += 1
                     per_kind_loc_total[kind] += 1

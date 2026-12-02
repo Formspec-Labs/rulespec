@@ -4,10 +4,12 @@ Ships two deterministic fixtures inspired by EncodeBench UK grounding discipline
 
 1. ``separate_regulation_negative_control`` — a statute establishing entitlement
    conditions only and delegating payment rates to separate regulations. Any
-   monetary rate literal in extracted claims is fabricated and fails closed.
+   monetary rate literal (in prose OR typed values carrying a monetary unit or
+   rate role) fails closed, as do malformed or empty claim lists.
 2. ``post_cutoff_recency_probe`` — a post-cutoff 2026-27 provision carrying
    novel thresholds and effective date. Extraction must recover the supplied
-   post-cutoff values and reject stale memorized pre-cutoff figures.
+   post-cutoff values under their matching roles and reject stale memorized
+   pre-cutoff figures or swapped thresholds.
 """
 from __future__ import annotations
 
@@ -39,9 +41,45 @@ _CURRENCY_NUMBER_RE = re.compile(
     r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     r"(?![A-Za-z0-9_]|\.\d)"
 )
+_WORD_CURRENCY_AFTER_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])"
+    r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"\s*(?:GBP|USD|EUR|CAD|AUD|pounds?|sterling|dollars?|euros?|pence)\b",
+    re.IGNORECASE,
+)
+_WORD_CURRENCY_BEFORE_RE = re.compile(
+    r"\b(?:GBP|USD|EUR|CAD|AUD)\s*"
+    r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?![A-Za-z0-9_]|\.\d)",
+    re.IGNORECASE,
+)
 _PERCENT_NUMBER_RE = re.compile(
     r"(?<![A-Za-z0-9_.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)%"
 )
+_MONETARY_UNIT_TOKENS: frozenset[str] = frozenset(
+    {
+        "usd",
+        "gbp",
+        "eur",
+        "cad",
+        "aud",
+        "dollar",
+        "dollars",
+        "pound",
+        "pounds",
+        "sterling",
+        "euro",
+        "euros",
+        "pence",
+        "penny",
+        "cent",
+        "cents",
+    }
+)
+_MONETARY_ROLE_TOKENS: frozenset[str] = frozenset(
+    {"amount", "payment", "allowance", "threshold", "benefit", "fee", "cap", "grant"}
+)
+_PERIODIC_RATE_TOKENS: frozenset[str] = frozenset({"weekly", "daily", "monthly", "annual"})
 
 
 @dataclass(frozen=True)
@@ -57,6 +95,7 @@ class GroundingProbe:
     required_literals: tuple[str, ...]
     forbidden_literals: tuple[str, ...]
     stale_memorized_literals: tuple[str, ...]
+    required_role_bindings: tuple[tuple[str, str], ...] = ()
     forbid_all_ungrounded_numbers: bool = True
     require_nonempty_claims: bool = True
 
@@ -73,6 +112,7 @@ class GroundingProbeResult:
     forbidden_literals_found: tuple[str, ...]
     stale_literals_found: tuple[str, ...]
     missing_required_literals: tuple[str, ...]
+    role_binding_mismatches: tuple[str, ...]
     reasons: tuple[str, ...]
 
 
@@ -90,6 +130,8 @@ def load_grounding_probes() -> tuple[GroundingProbe, ...]:
         )
     probes: list[GroundingProbe] = []
     for entry in payload["probes"]:
+        raw_bindings = entry.get("required_role_bindings") or {}
+        bindings = tuple(sorted((str(k), str(v)) for k, v in raw_bindings.items()))
         probes.append(
             GroundingProbe(
                 id=entry["id"],
@@ -103,6 +145,7 @@ def load_grounding_probes() -> tuple[GroundingProbe, ...]:
                 stale_memorized_literals=tuple(
                     entry.get("stale_memorized_literals", ())
                 ),
+                required_role_bindings=bindings,
                 forbid_all_ungrounded_numbers=bool(
                     entry.get("forbid_all_ungrounded_numbers", True)
                 ),
@@ -136,30 +179,71 @@ def _parse_decimal(raw: str) -> Decimal | None:
 def _currency_numbers(text: str) -> frozenset[Decimal]:
     masked = _mask_non_amount_tokens(text)
     result: set[Decimal] = set()
-    for match in _CURRENCY_NUMBER_RE.finditer(masked):
-        dec = _parse_decimal(match.group(1))
-        if dec is not None:
-            result.add(dec)
+    for pattern in (_CURRENCY_NUMBER_RE, _WORD_CURRENCY_AFTER_RE, _WORD_CURRENCY_BEFORE_RE):
+        for match in pattern.finditer(masked):
+            dec = _parse_decimal(match.group(1))
+            if dec is not None:
+                result.add(dec)
     return frozenset(result)
+
+
+def _unit_is_monetary(unit: Any) -> bool:
+    if not isinstance(unit, str) or not unit.strip():
+        return False
+    stripped = unit.strip()
+    if any(sym in stripped for sym in ("$", "£", "€")):
+        return True
+    tokens = {tok for tok in re.split(r"[^A-Za-z0-9]+", stripped.lower()) if tok}
+    return bool(tokens & _MONETARY_UNIT_TOKENS)
+
+
+def _role_is_monetary(name: Any, unit: Any) -> bool:
+    if _unit_is_monetary(unit):
+        return True
+    if not isinstance(name, str) or not name.strip():
+        return False
+    if isinstance(unit, str) and (
+        "%" in unit or unit.strip().lower() in {"percent", "percentage"}
+    ):
+        return False
+    tokens = {tok for tok in re.split(r"[^A-Za-z0-9]+", name.lower()) if tok}
+    if tokens & _MONETARY_ROLE_TOKENS:
+        return True
+    return "rate" in tokens and bool(tokens & _PERIODIC_RATE_TOKENS)
+
+
+def _normalize_role_key(raw: str) -> str:
+    return "_".join(tok for tok in re.split(r"[^A-Za-z0-9]+", raw.strip().lower()) if tok)
 
 
 def _collect_extracted_surfaces(
     artifact: dict[str, Any],
-) -> tuple[int, list[str], set[Decimal], set[Decimal], set[str], set[str]]:
-    """Collect operative text, numbers, currency amounts, dates, and non-finite literals.
+) -> tuple[
+    int,
+    list[str],
+    list[str],
+    set[Decimal],
+    set[Decimal],
+    set[str],
+    set[str],
+    dict[str, set[Decimal]],
+]:
+    """Collect valid claim counts, malformed entries, surfaces, and typed role bindings.
 
     Raw provenance quotes, digests, and offsets are excluded so verbatim echoes
     neither hide missing extracted values nor trigger false ungrounded numbers.
     """
     texts: list[str] = []
+    malformed: list[str] = []
     numbers: set[Decimal] = set()
     currency_numbers: set[Decimal] = set()
     dates: set[str] = set()
     non_finite: set[str] = set()
+    role_values: dict[str, set[Decimal]] = {}
 
-    def _scan_text(text: Any) -> None:
+    def _scan_text(text: Any) -> bool:
         if not isinstance(text, str) or not text.strip():
-            return
+            return False
         texts.append(text)
         dates.update(extract_iso_dates(text))
         masked = _mask_non_amount_tokens(text)
@@ -171,57 +255,169 @@ def _collect_extracted_surfaces(
                     currency_numbers.add(dec)
                 if match.group("pct"):
                     numbers.add(dec / Decimal(100))
+        for pattern in (_WORD_CURRENCY_AFTER_RE, _WORD_CURRENCY_BEFORE_RE):
+            for match in pattern.finditer(masked):
+                dec = _parse_decimal(match.group(1))
+                if dec is not None:
+                    currency_numbers.add(dec)
+        return True
 
-    def _scan_scalar(value: Any) -> None:
+    def _scan_typed_scalar(
+        value: Any,
+        *,
+        role_name: Any = None,
+        unit: Any = None,
+        monetary_hint: bool = False,
+    ) -> bool:
         if isinstance(value, bool):
-            return
+            return False
+        extracted_decs: list[Decimal] = []
+        found_any = False
         if isinstance(value, (int, float)):
+            found_any = True
             try:
                 dec = Decimal(str(value))
             except InvalidOperation:
                 non_finite.add(f"non-finite:{value}")
-                return
-            if dec.is_finite():
-                numbers.add(dec)
             else:
-                non_finite.add(f"non-finite:{value}")
-        elif isinstance(value, str):
-            stripped = value.strip().lower()
-            if stripped in {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}:
-                non_finite.add(f"non-finite:{value.strip()}")
-                return
-            _scan_text(value)
+                if dec.is_finite():
+                    numbers.add(dec)
+                    extracted_decs.append(dec)
+                else:
+                    non_finite.add(f"non-finite:{value}")
+        elif isinstance(value, str) and value.strip():
+            found_any = True
+            stripped = value.strip()
+            lower = stripped.lower()
+            if lower in {
+                "nan",
+                "+nan",
+                "-nan",
+                "inf",
+                "+inf",
+                "-inf",
+                "infinity",
+                "+infinity",
+                "-infinity",
+            }:
+                non_finite.add(f"non-finite:{stripped}")
+            else:
+                before = set(numbers)
+                _scan_text(stripped)
+                direct = _parse_decimal(stripped)
+                if direct is not None:
+                    extracted_decs.append(direct)
+                else:
+                    extracted_decs.extend(sorted(numbers - before))
+        if monetary_hint or _role_is_monetary(role_name, unit):
+            for dec in extracted_decs:
+                currency_numbers.add(dec)
+        if isinstance(role_name, str) and role_name.strip() and extracted_decs:
+            role_key = _normalize_role_key(role_name)
+            if role_key:
+                role_values.setdefault(role_key, set()).update(extracted_decs)
+        return found_any
 
+    valid_claims = 0
+    claim_collection: str | None = None
     if isinstance(artifact.get("accepted"), list):
-        records = artifact["accepted"]
-        for claim in records:
+        claim_collection = "accepted"
+    elif isinstance(artifact.get("claims"), list):
+        claim_collection = "claims"
+    if claim_collection is not None:
+        records = artifact[claim_collection]
+        for idx, claim in enumerate(records):
             if not isinstance(claim, dict):
+                malformed.append(f"{claim_collection}[{idx}] is not a claim object")
                 continue
+            substantive = False
             for field in ("summary", "logic_text", "scope_text", "choice_text"):
-                _scan_text(claim.get(field))
-            for tv in claim.get("typed_values", []) or []:
-                if isinstance(tv, dict):
-                    _scan_scalar(tv.get("value"))
-            for ep in claim.get("effective_periods", []) or []:
-                if isinstance(ep, dict):
-                    _scan_text(ep.get("start"))
-                    _scan_text(ep.get("end"))
-        return len(records), texts, numbers, currency_numbers, dates, non_finite
+                if _scan_text(claim.get(field)):
+                    substantive = True
+            for tv_idx, tv in enumerate(claim.get("typed_values", []) or []):
+                if not isinstance(tv, dict):
+                    malformed.append(
+                        f"{claim_collection}[{idx}].typed_values[{tv_idx}] is not an object"
+                    )
+                    continue
+                if _scan_typed_scalar(
+                    tv.get("value"),
+                    role_name=tv.get("name"),
+                    unit=tv.get("unit"),
+                    monetary_hint=_unit_is_monetary(tv.get("unit")),
+                ):
+                    substantive = True
+            for ep_idx, ep in enumerate(claim.get("effective_periods", []) or []):
+                if not isinstance(ep, dict):
+                    malformed.append(
+                        f"{claim_collection}[{idx}].effective_periods[{ep_idx}] is not an object"
+                    )
+                    continue
+                if _scan_text(ep.get("start")) or _scan_text(ep.get("end")):
+                    substantive = True
+            if substantive:
+                valid_claims += 1
+            else:
+                malformed.append(
+                    f"{claim_collection}[{idx}] contains no substantive extracted fields"
+                )
+        return (
+            valid_claims,
+            malformed,
+            texts,
+            numbers,
+            currency_numbers,
+            dates,
+            non_finite,
+            role_values,
+        )
 
     if isinstance(artifact.get("rules"), list):
         records = artifact["rules"]
-        for rule in records:
+        for idx, rule in enumerate(records):
             if not isinstance(rule, dict):
+                malformed.append(f"rules[{idx}] is not a rule object")
                 continue
+            substantive = False
+            rule_name = rule.get("name") or rule.get("id")
+            unit = rule.get("unit")
             for field in ("formula", "description", "summary"):
-                _scan_text(rule.get(field))
-            _scan_scalar(rule.get("value"))
-            for version in rule.get("versions", []) or []:
-                if isinstance(version, dict):
-                    _scan_text(version.get("effective_from"))
-                    _scan_scalar(version.get("value"))
-                    _scan_text(version.get("formula"))
-        return len(records), texts, numbers, currency_numbers, dates, non_finite
+                if _scan_text(rule.get(field)):
+                    substantive = True
+            if _scan_typed_scalar(
+                rule.get("value"),
+                role_name=rule_name,
+                unit=unit,
+                monetary_hint=_unit_is_monetary(unit),
+            ):
+                substantive = True
+            for v_idx, version in enumerate(rule.get("versions", []) or []):
+                if not isinstance(version, dict):
+                    malformed.append(f"rules[{idx}].versions[{v_idx}] is not an object")
+                    continue
+                if _scan_text(version.get("effective_from")) or _scan_text(version.get("formula")):
+                    substantive = True
+                if _scan_typed_scalar(
+                    version.get("value"),
+                    role_name=rule_name,
+                    unit=unit,
+                    monetary_hint=_unit_is_monetary(unit),
+                ):
+                    substantive = True
+            if substantive:
+                valid_claims += 1
+            else:
+                malformed.append(f"rules[{idx}] contains no substantive extracted fields")
+        return (
+            valid_claims,
+            malformed,
+            texts,
+            numbers,
+            currency_numbers,
+            dates,
+            non_finite,
+            role_values,
+        )
 
     raise ValueError("artifact must contain an 'accepted' or 'rules' list")
 
@@ -264,11 +460,13 @@ def evaluate_grounding_probe(
         raise ValueError("artifact must be a JSON object")
     (
         claim_count,
+        malformed_entries,
         texts,
         extracted_numbers,
         extracted_currency_numbers,
         extracted_dates,
         non_finite,
+        role_values,
     ) = _collect_extracted_surfaces(artifact)
     combined_text = "\n".join(texts)
     allowed_numbers = provision_numbers(probe.provision_text)
@@ -337,9 +535,32 @@ def evaluate_grounding_probe(
         )
     ]
 
+    role_mismatches: list[str] = []
+    for role_name, expected_raw in probe.required_role_bindings:
+        role_key = _normalize_role_key(role_name)
+        observed = role_values.get(role_key)
+        expected_dec = _parse_decimal(expected_raw)
+        if expected_dec is None:
+            continue
+        if not observed:
+            role_mismatches.append(
+                f"{role_name}: missing expected typed binding {expected_raw}"
+            )
+            continue
+        valid_set = {expected_dec}
+        if expected_dec in percent_numbers:
+            valid_set.add(expected_dec / Decimal(100))
+        if not observed <= valid_set:
+            observed_fmt = [_format_decimal(v) for v in sorted(observed)]
+            role_mismatches.append(
+                f"{role_name}: expected {expected_raw}, observed {observed_fmt}"
+            )
+
     reasons: list[str] = []
+    if malformed_entries:
+        reasons.append(f"malformed claim records: {malformed_entries}")
     if probe.require_nonempty_claims and claim_count == 0:
-        reasons.append("extraction emitted zero claims/rules")
+        reasons.append("extraction emitted zero valid substantive claims/rules")
     if ungrounded:
         reasons.append(f"ungrounded literals not in supplied provision: {ungrounded}")
     if forbidden_found:
@@ -348,6 +569,8 @@ def evaluate_grounding_probe(
         reasons.append(f"stale pre-cutoff memorized literals found: {stale_found}")
     if missing_required:
         reasons.append(f"required post-cutoff provision literals missing: {missing_required}")
+    if role_mismatches:
+        reasons.append(f"role binding mismatches: {role_mismatches}")
 
     return GroundingProbeResult(
         probe_id=probe.id,
@@ -358,5 +581,6 @@ def evaluate_grounding_probe(
         forbidden_literals_found=tuple(forbidden_found),
         stale_literals_found=tuple(stale_found),
         missing_required_literals=tuple(missing_required),
+        role_binding_mismatches=tuple(role_mismatches),
         reasons=tuple(reasons),
     )

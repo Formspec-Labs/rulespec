@@ -32,8 +32,9 @@ from typing import Any
 
 from .judge import DEFAULT_PROVISION_CHARS, truncate_provision
 
-MUTATOR_VERSION = "1.0.0"
+MUTATOR_VERSION = "1.1.0"
 SUITE_SCHEMA_VERSION = "rulespec-verifier-suite/1"
+JUDGE_VIEW_SCHEMA_VERSION = "rulespec-verifier-view/1"
 
 DEFECT_KINDS: tuple[str, ...] = (
     "conjunct_dropped",
@@ -162,6 +163,9 @@ _DOTTED_CODE_RE = re.compile(r"\b\d+(?:\.\d+){2,}\b")
 _ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
 _TAX_YEAR_RANGE_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}-\d{2}(?!\d)")
 _ALNUM_DASH_CODE_RE = re.compile(r"\b[A-Za-z]{1,6}-\d+[A-Za-z0-9-]*\b")
+_SCIENTIFIC_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+(?![A-Za-z0-9_.])"
+)
 _NUMBER_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_.])"
     r"(?P<currency>[$£€])?"
@@ -170,6 +174,44 @@ _NUMBER_TOKEN_RE = re.compile(
     r"(?![A-Za-z0-9_]|\.\d)"
 )
 _DURATION_SIMPLE_RE = re.compile(r"^P(\d+)([YMWD])$")
+
+_MONTH_NAMES: dict[int, tuple[str, ...]] = {
+    1: ("january", "jan"),
+    2: ("february", "feb"),
+    3: ("march", "mar"),
+    4: ("april", "apr"),
+    5: ("may",),
+    6: ("june", "jun"),
+    7: ("july", "jul"),
+    8: ("august", "aug"),
+    9: ("september", "sept", "sep"),
+    10: ("october", "oct"),
+    11: ("november", "nov"),
+    12: ("december", "dec"),
+}
+_CONJUNCT_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "and",
+        "not",
+        "true",
+        "false",
+        "none",
+        "null",
+        "has",
+        "have",
+        "the",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "when",
+        "into",
+        "are",
+        "was",
+        "were",
+    }
+)
 
 
 def canonical_json_text(value: Any) -> str:
@@ -232,11 +274,12 @@ def leaf_differences(
 
 
 def _mask_non_amount_tokens(text: str) -> str:
-    """Replace dotted codes, ISO dates, tax-year ranges, and form codes with spaces."""
+    """Replace dotted codes, ISO dates, tax-year ranges, scientific literals, and form codes."""
     masked = _DOTTED_CODE_RE.sub(lambda m: " " * len(m.group(0)), text)
     masked = _ISO_DATE_RE.sub(lambda m: " " * len(m.group(0)), masked)
     masked = _TAX_YEAR_RANGE_RE.sub(lambda m: " " * len(m.group(0)), masked)
     masked = _ALNUM_DASH_CODE_RE.sub(lambda m: " " * len(m.group(0)), masked)
+    masked = _SCIENTIFIC_NUMBER_RE.sub(lambda m: " " * len(m.group(0)), masked)
     return masked
 
 
@@ -280,6 +323,53 @@ def _window_has_year(window: str, year: int) -> bool:
     """Return True iff ``year`` appears as a standalone 4-digit year in ``window``."""
     pattern = re.compile(rf"(?<![0-9.]){year}(?![0-9]|\.\d)")
     return pattern.search(window) is not None
+
+
+def _window_supports_iso_date(window: str, iso_date: str) -> bool:
+    """Return True iff ``window`` carries operative evidence for ``iso_date``.
+
+    Accepts the exact ISO spelling ``YYYY-MM-DD`` or a month-day-year /
+    day-month-year phrase matching the same calendar date. A bare year in a
+    heading does not satisfy this guard when the operative date was truncated.
+    """
+    if re.search(rf"(?<!\d){re.escape(iso_date)}(?!\d)", window) is not None:
+        return True
+    try:
+        parsed = date.fromisoformat(iso_date)
+    except ValueError:
+        return False
+    months = "|".join(re.escape(m) for m in _MONTH_NAMES[parsed.month])
+    day_pat = rf"0?{parsed.day}"
+    year_pat = str(parsed.year)
+    mdy = re.compile(
+        rf"(?<![A-Za-z])(?:{months})\.?\s+{day_pat}(?:st|nd|rd|th)?,?\s+{year_pat}(?!\d)",
+        re.IGNORECASE,
+    )
+    dmy = re.compile(
+        rf"(?<!\d){day_pat}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{months})\.?,?\s+{year_pat}(?!\d)",
+        re.IGNORECASE,
+    )
+    return mdy.search(window) is not None or dmy.search(window) is not None
+
+
+def _window_supports_conjunct(window: str, fragment: str) -> bool:
+    """Return True iff ``window`` carries numeric and lexical evidence for ``fragment``."""
+    frag_nums = provision_numbers(fragment)
+    if frag_nums and not (frag_nums <= provision_numbers(window)):
+        return False
+    # Split camelCase, snake_case, and punctuation into substantive word tokens.
+    expanded = re.sub(r"([a-z])([A-Z])", r"\1 \2", fragment)
+    words = [
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z]{3,}", expanded.replace("_", " "))
+        if tok.lower() not in _CONJUNCT_STOPWORDS
+    ]
+    if words:
+        return any(
+            window_mentions_word(window, _actor_surface_forms(word))
+            for word in words
+        )
+    return bool(frag_nums)
 
 
 def _whole_word_pattern(forms: Iterable[str]) -> re.Pattern[str]:
@@ -646,7 +736,147 @@ class _CandidateEdit:
     new_value: Any
 
 
+def _format_diff_path(path: tuple[str | int, ...]) -> str:
+    out = ""
+    for part in path:
+        if isinstance(part, int):
+            out += f"[{part}]"
+        else:
+            out = part if not out else f"{out}.{part}"
+    return out
+
+
+def _project_claim(rec: dict[str, Any]) -> dict[str, Any]:
+    """Project one extrapolator claim into a blind single-authoritative-field view.
+
+    Drops redundant fields (``kind``, ``summary``, ``*_quote``, ``evidence``,
+    ``assertion_ids``) so a single-leaf defect cannot be detected from internal
+    self-contradictions without reading the provision.
+    """
+    projected: dict[str, Any] = {}
+    for key in (
+        "id",
+        "actor",
+        "action",
+        "object",
+        "modality",
+        "scope_text",
+        "choice_text",
+        "logic_text",
+        "jurisdiction",
+    ):
+        val = rec.get(key)
+        if isinstance(val, str) and val != "":
+            projected[key] = val
+    if isinstance(rec.get("typed_values"), list):
+        projected["typed_values"] = [
+            {
+                k: deepcopy(tv[k])
+                for k in ("name", "value", "datatype", "comparator", "unit", "anchor")
+                if k in tv
+            }
+            for tv in rec["typed_values"]
+            if isinstance(tv, dict)
+        ]
+    if isinstance(rec.get("effective_periods"), list):
+        projected["effective_periods"] = [
+            {k: deepcopy(ep[k]) for k in ("start", "end") if k in ep}
+            for ep in rec["effective_periods"]
+            if isinstance(ep, dict)
+        ]
+    return projected
+
+
+def _project_rule(rec: dict[str, Any]) -> dict[str, Any]:
+    """Project one RuleSpec rule into a blind single-authoritative-field view."""
+    projected: dict[str, Any] = {}
+    for key in (
+        "name",
+        "id",
+        "entity",
+        "actor",
+        "period",
+        "modality",
+        "formula",
+        "logic_text",
+        "scope_text",
+        "value",
+    ):
+        if key in rec and rec[key] is not None:
+            projected[key] = deepcopy(rec[key])
+    if isinstance(rec.get("typed_values"), list):
+        projected["typed_values"] = [
+            {
+                k: deepcopy(tv[k])
+                for k in ("name", "value", "datatype", "comparator", "unit", "anchor")
+                if k in tv
+            }
+            for tv in rec["typed_values"]
+            if isinstance(tv, dict)
+        ]
+    if isinstance(rec.get("effective_periods"), list):
+        projected["effective_periods"] = [
+            {k: deepcopy(ep[k]) for k in ("start", "end") if k in ep}
+            for ep in rec["effective_periods"]
+            if isinstance(ep, dict)
+        ]
+    if isinstance(rec.get("versions"), list):
+        projected["versions"] = [
+            {
+                k: deepcopy(ver[k])
+                for k in ("effective_from", "value", "formula")
+                if k in ver
+            }
+            for ver in rec["versions"]
+            if isinstance(ver, dict)
+        ]
+    return projected
+
+
+def project_judge_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
+    """Project a compiled rulebook or rules artifact into the blind judge view.
+
+    Preserves Python object identity (aliasing) across record entries so the
+    mutator's single-leaf post-condition still refuses aliased trees.
+    """
+    if not isinstance(artifact, dict):
+        raise ValueError("artifact must be a JSON object")
+    if (
+        artifact.get("schema_version") == JUDGE_VIEW_SCHEMA_VERSION
+        and isinstance(artifact.get("claims"), list)
+    ):
+        return deepcopy(artifact)
+
+    memo: dict[int, dict[str, Any]] = {}
+    if isinstance(artifact.get("accepted"), list):
+        claims: list[Any] = []
+        for rec in artifact["accepted"]:
+            if not isinstance(rec, dict):
+                continue
+            obj_id = id(rec)
+            if obj_id not in memo:
+                memo[obj_id] = _project_claim(rec)
+            claims.append(memo[obj_id])
+        return {
+            "schema_version": JUDGE_VIEW_SCHEMA_VERSION,
+            "claims": claims,
+        }
+    if isinstance(artifact.get("rules"), list):
+        rules: list[Any] = []
+        for rec in artifact["rules"]:
+            if not isinstance(rec, dict):
+                continue
+            obj_id = id(rec)
+            if obj_id not in memo:
+                memo[obj_id] = _project_rule(rec)
+            rules.append(memo[obj_id])
+        return {"rules": rules}
+    return deepcopy(artifact)
+
+
 def _artifact_records(doc: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    if isinstance(doc.get("claims"), list):
+        return "claims", doc["claims"]
     if isinstance(doc.get("accepted"), list):
         return "accepted", doc["accepted"]
     if isinstance(doc.get("rules"), list):
@@ -665,6 +895,7 @@ def _record_identity(record: dict[str, Any], index: int) -> str:
 def _collect_conjunct_candidates(
     collection: str,
     records: list[dict[str, Any]],
+    window: str,
 ) -> list[_CandidateEdit]:
     candidates: list[_CandidateEdit] = []
     expr_fields = ("logic_text", "formula", "scope_text")
@@ -680,10 +911,12 @@ def _collect_conjunct_candidates(
             if not conjuncts:
                 continue
             for drop_idx, (c_start, c_end) in enumerate(conjuncts):
+                dropped_fragment = raw[c_start:c_end]
+                if not _window_supports_conjunct(window, dropped_fragment):
+                    continue
                 mutated = _drop_conjunct_at(raw, conjuncts, drop_idx)
                 if not mutated.strip() or mutated == raw:
                     continue
-                dropped_fragment = raw[c_start:c_end]
                 candidates.append(
                     _CandidateEdit(
                         locator=Locator(
@@ -810,9 +1043,8 @@ def _collect_date_or_period_candidates(
                     shifted = _shift_iso_date_one_year(raw_date)
                     if shifted is None:
                         continue
-                    orig_year = int(raw_date[:4])
                     new_year = int(shifted[:4])
-                    if not _window_has_year(window, orig_year) or _window_has_year(
+                    if not _window_supports_iso_date(window, raw_date) or _window_has_year(
                         window, new_year
                     ):
                         continue
@@ -845,9 +1077,8 @@ def _collect_date_or_period_candidates(
                 shifted = _shift_iso_date_one_year(raw_date)
                 if shifted is None:
                     continue
-                orig_year = int(raw_date[:4])
                 new_year = int(shifted[:4])
-                if not _window_has_year(window, orig_year) or _window_has_year(
+                if not _window_supports_iso_date(window, raw_date) or _window_has_year(
                     window, new_year
                 ):
                     continue
@@ -1148,14 +1379,15 @@ def mutate_artifact(
         raise ValueError(f"Unsupported defect kind: {kind!r}")
     if not isinstance(artifact, dict):
         raise ValueError("artifact must be a JSON object")
-    extracted = _artifact_records(artifact)
+    projected = project_judge_artifact(artifact)
+    extracted = _artifact_records(projected)
     if extracted is None:
         return None
     collection, records = extracted
     window = truncate_provision(provision_text, provision_chars)
 
     if kind == "conjunct_dropped":
-        candidates = _collect_conjunct_candidates(collection, records)
+        candidates = _collect_conjunct_candidates(collection, records, window)
     elif kind == "modality_flipped":
         candidates = _collect_modality_candidates(collection, records, window)
     elif kind == "actor_entity_swapped":
@@ -1174,8 +1406,8 @@ def mutate_artifact(
 
     for cand_idx in order:
         candidate = candidates[cand_idx]
-        control = deepcopy(artifact)
-        defective = deepcopy(artifact)
+        control = deepcopy(projected)
+        defective = deepcopy(projected)
         _apply_path(defective, candidate.path, candidate.new_value)
 
         # Strict post-condition: exactly one leaf changed. Catches aliased
@@ -1221,12 +1453,24 @@ def audit_mutation_pair(
         errors.append(f"expected exactly 1 leaf difference, found {len(diffs)}")
         return errors
 
+    diff_path, orig_leaf, mut_leaf = diffs[0]
     loc = asdict(locator) if isinstance(locator, Locator) else locator
+    if loc.get("kind") != kind:
+        errors.append(f"locator kind {loc.get('kind')!r} != {kind!r}")
     original = loc.get("original")
     mutated = loc.get("mutated")
+    field_path = str(loc.get("field_path") or "")
+    actual_path = _format_diff_path(diff_path)
+    if field_path != actual_path:
+        errors.append(f"locator field_path {field_path!r} != actual diff path {actual_path!r}")
+    leaf_name = field_path.rsplit(".", 1)[-1] if "." in field_path else field_path
+    expected_generic = leaf_name in GENERIC_LOCATOR_FIELDS
+    if loc.get("is_generic_field") is not expected_generic:
+        errors.append(
+            f"locator is_generic_field={loc.get('is_generic_field')!r} disagrees with {field_path!r}"
+        )
 
     if kind == "conjunct_dropped":
-        _, orig_leaf, mut_leaf = diffs[0]
         if not isinstance(orig_leaf, str) or not isinstance(mut_leaf, str):
             errors.append("conjunct_dropped diff must involve string leaves")
         else:
@@ -1234,14 +1478,19 @@ def audit_mutation_pair(
             if conjuncts is None:
                 errors.append("control leaf is not a guard-passing pure conjunction")
             else:
-                valid_drops = {
-                    _drop_conjunct_at(orig_leaf, conjuncts, idx)
-                    for idx in range(len(conjuncts))
-                }
-                if mut_leaf not in valid_drops:
+                matched = False
+                for idx, (c_start, c_end) in enumerate(conjuncts):
+                    if _drop_conjunct_at(orig_leaf, conjuncts, idx) == mut_leaf:
+                        dropped = orig_leaf[c_start:c_end]
+                        if original != dropped or mutated != mut_leaf:
+                            errors.append("conjunct locator does not match dropped conjunct")
+                        if not _window_supports_conjunct(provision_window, dropped):
+                            errors.append(f"provision window lacks evidence for dropped conjunct {dropped!r}")
+                        matched = True
+                        break
+                if not matched:
                     errors.append("defective leaf is not a single dropped conjunct of control")
     elif kind == "modality_flipped":
-        _, orig_leaf, mut_leaf = diffs[0]
         if orig_leaf != original or mut_leaf != mutated:
             errors.append("modality locator disagrees with diffed leaves")
         if not isinstance(original, str) or original not in _MODALITY_CUES:
@@ -1251,7 +1500,6 @@ def audit_mutation_pair(
         elif not window_mentions_word(provision_window, _MODALITY_CUES[original]):
             errors.append(f"provision window lacks modal cue for {original!r}")
     elif kind == "actor_entity_swapped":
-        _, orig_leaf, mut_leaf = diffs[0]
         if orig_leaf != original or mut_leaf != mutated:
             errors.append("actor/entity locator disagrees with diffed leaves")
         if not isinstance(original, str) or not isinstance(mutated, str):
@@ -1264,7 +1512,8 @@ def audit_mutation_pair(
             if window_mentions_word(provision_window, _actor_surface_forms(mutated)):
                 errors.append(f"provision window mentions replacement actor/entity {mutated!r}")
     elif kind == "date_or_period_shifted":
-        field_path = str(loc.get("field_path") or "")
+        if orig_leaf != original or mut_leaf != mutated:
+            errors.append("date/period locator disagrees with diffed leaves")
         allowed_suffixes = (".start", ".end", ".effective_from", ".period", ".unit", ".value")
         if not field_path.endswith(allowed_suffixes):
             errors.append(f"non-operative field path mutated for date/period: {field_path!r}")
@@ -1272,9 +1521,9 @@ def audit_mutation_pair(
             if not isinstance(mutated, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", mutated):
                 errors.append("shifted date is not ISO YYYY-MM-DD")
             else:
-                orig_y, new_y = int(original[:4]), int(mutated[:4])
-                if not _window_has_year(provision_window, orig_y):
-                    errors.append(f"provision window lacks original year {orig_y}")
+                new_y = int(mutated[:4])
+                if not _window_supports_iso_date(provision_window, original):
+                    errors.append(f"provision window lacks operative evidence for date {original!r}")
                 if _window_has_year(provision_window, new_y):
                     errors.append(f"provision window already contains shifted year {new_y}")
         elif isinstance(original, str) and isinstance(mutated, str):
@@ -1297,11 +1546,27 @@ def audit_mutation_pair(
             errors.append("invalid date_or_period_shifted locator payload")
     elif kind == "amount_threshold_edited":
         window_nums = provision_numbers(provision_window)
-        field_path = str(loc.get("field_path") or "")
-        _, orig_leaf, _ = diffs[0]
         if field_path.endswith((".formula", ".logic_text")):
-            if not isinstance(orig_leaf, str) or _scan_expression_numbers(orig_leaf) is None:
-                errors.append("formula/logic leaf fails amount expression guards")
+            if not isinstance(orig_leaf, str) or not isinstance(mut_leaf, str):
+                errors.append("formula/logic amount diff must involve string leaves")
+            else:
+                tokens = _scan_expression_numbers(orig_leaf)
+                if tokens is None:
+                    errors.append("formula/logic leaf fails amount expression guards")
+                elif not any(
+                    raw_tok == str(original)
+                    and orig_leaf[:start] + str(mutated) + orig_leaf[end:] == mut_leaf
+                    for start, end, raw_tok in tokens
+                ):
+                    errors.append("amount locator does not match the edited numeric token in expression")
+        else:
+            if (
+                isinstance(original, bool)
+                or isinstance(mutated, bool)
+                or orig_leaf != original
+                or mut_leaf != mutated
+            ):
+                errors.append("amount locator disagrees with diffed leaves")
         try:
             orig_dec = Decimal(str(original).replace(",", "").strip())
             mut_dec = Decimal(str(mutated).replace(",", "").strip())
@@ -1394,6 +1659,17 @@ def build_mutation_suite(
             )
             if mutation is None:
                 continue
+            audit_errors = audit_mutation_pair(
+                control=mutation.control,
+                defective=mutation.defective,
+                provision_window=mutation.provision_window,
+                kind=kind,
+                locator=mutation.locator,
+            )
+            if audit_errors:
+                raise RuntimeError(
+                    f"mutator emitted pair failing self-audit for {source_id!r} ({kind}): {audit_errors}"
+                )
             pair_num += 1
             counts[kind] += 1
             pair_id = f"{kind}-{pair_num:04d}-{mutation.defective_sha256[:8]}"
@@ -1417,7 +1693,7 @@ def build_mutation_suite(
                     "artifact": artifact_doc,
                     "artifact_json": artifact_json,
                     "artifact_sha256": artifact_sha,
-                    "locator": locator_dict if role == "defective" else None,
+                    "locator": dict(locator_dict) if role == "defective" else None,
                 }
                 cases.append(case_entry)
                 case_identities.append(
@@ -1429,6 +1705,7 @@ def build_mutation_suite(
                         "provision_sha256": mutation.provision_sha256,
                         "artifact_sha256": artifact_sha,
                         "generator_model": generator_model,
+                        "locator": dict(locator_dict) if role == "defective" else None,
                     }
                 )
             break

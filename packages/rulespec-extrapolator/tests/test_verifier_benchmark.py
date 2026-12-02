@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import asdict
 from decimal import Decimal
 import json
 import math
 
 import pytest
 
+from rulespec_extrapolator.core import compile_candidates
+from rulespec_extrapolator.documents import prepare_document
 from rulespec_extrapolator.verifier import (
     DEFECT_KINDS,
+    JUDGE_VIEW_SCHEMA_VERSION,
+    MAX_JUDGE_JSON_DEPTH,
     MUTATOR_VERSION,
     TRUNCATION_NOTE,
     CrossFamilyJudgeHarness,
@@ -26,13 +31,16 @@ from rulespec_extrapolator.verifier import (
     check_cross_family,
     detection_at_false_alarm_ceiling,
     evaluate_grounding_probe,
+    extract_json_object,
     fold_verifier_board,
+    judge_call_to_run_row,
     leaf_differences,
     load_grounding_probes,
     localize,
     model_family,
     mutate_artifact,
     paired_metrics,
+    project_judge_artifact,
     provision_numbers,
     truncate_provision,
 )
@@ -167,12 +175,8 @@ def test_conjunct_dropped_guards_and_whitespace_preservation():
     }
     mut = mutate_artifact(artifact, provision, "conjunct_dropped", seed=3)
     assert mut is not None
-    mutated_text = mut.defective["accepted"][0]["logic_text"]
-    assert mutated_text in {
-        '  is_verified  ',
-        '  country == "Bosnia and Herzegovina"  ',
-    }
-    assert "Bosnia and Herzegovina" in mutated_text or mutated_text.strip() == "is_verified"
+    mutated_text = mut.defective["claims"][0]["logic_text"]
+    assert mutated_text == '  country == "Bosnia and Herzegovina"  '
 
     # Rejects '#' outside string literals, top-level 'or', ':', and 'if'/'else'.
     for disallowed in (
@@ -251,7 +255,7 @@ def test_date_or_period_shifted_guards_daylight_leapday_and_metadata():
         leap, "Effective on 2024-02-29 for covered filers.", "date_or_period_shifted", seed=0
     )
     assert mut is not None
-    assert mut.defective["accepted"][0]["effective_periods"][0]["start"] == "2025-02-28"
+    assert mut.defective["claims"][0]["effective_periods"][0]["start"] == "2025-02-28"
 
     # Refuses shift when shifted year already appears in the window.
     assert (
@@ -352,7 +356,7 @@ def test_amount_threshold_edited_decimal_equality_and_all_numeric_guards():
         rate_doc, "The basic rate is 20%.", "amount_threshold_edited", seed=0
     )
     assert mut is not None
-    mutated_val = mut.defective["accepted"][0]["typed_values"][0]["value"]
+    mutated_val = mut.defective["claims"][0]["typed_values"][0]["value"]
     assert Decimal(mutated_val) != Decimal("0.2")
     assert Decimal(mutated_val) not in provision_numbers("The basic rate is 20%.")
 
@@ -775,10 +779,17 @@ def test_truncate_provision_exact_two_thirds_head_one_third_tail():
     assert prefix.startswith("OPENING_RULE:")
     assert suffix.endswith(":CLOSING_EXCEPTION")
 
-    # Tight budget where tail == 0 never exceeds max_chars (no Python text[-0:] bug).
-    tight = len(TRUNCATION_NOTE) + 1
-    assert len(truncate_provision(text, max_chars=tight)) <= tight
-    assert len(truncate_provision(text, max_chars=10)) == 10
+    # Boundary budgets around TRUNCATION_NOTE:
+    # 1. Exact note length leaves budget == 0 -> head-only prefix (marker omitted).
+    at_note = len(TRUNCATION_NOTE)
+    assert truncate_provision(text, max_chars=at_note) == text[:at_note]
+    # 2. Minimum positive budget (budget == 1) -> head == 0, tail == 1 (tail preserved).
+    min_pos = len(TRUNCATION_NOTE) + 1
+    assert truncate_provision(text, max_chars=min_pos) == TRUNCATION_NOTE + text[-1:]
+    # 3. Small positive budget (budget == 3) -> exact 2/3 head (2) and 1/3 tail (1).
+    small_pos = len(TRUNCATION_NOTE) + 3
+    assert truncate_provision(text, max_chars=small_pos) == text[:2] + TRUNCATION_NOTE + text[-1:]
+    assert truncate_provision(text, max_chars=10) == text[:10]
     assert truncate_provision("short", max_chars=100) == "short"
     assert truncate_provision(None, max_chars=100) == ""
 
@@ -952,7 +963,8 @@ def test_judge_harness_truncation_parse_schema_coercion_and_escalation():
     assert r_bad_esc.escalation_error.type == "cross_family_guard"
     assert esc_blocked_calls == ["claude-sonnet-5-5"]
 
-    # 7. Refusal on escalation records escalation_error="refusal" and keeps valid first verdict.
+    # 7. Refusal on escalation is TERMINAL for the judged case (ok=False, payload=None),
+    # preserving both attempts and combined tokens for diagnostics.
     esc_refusal_calls: list[str] = []
 
     def esc_refusal_transport(req: JudgeTransportRequest) -> JudgeTransportResponse:
@@ -965,6 +977,7 @@ def test_judge_harness_truncation_parse_schema_coercion_and_escalation():
         return JudgeTransportResponse(
             text='{"verdict": "pass", "confidence": 0.9, "findings": []}',
             stop_reason="refusal",
+            refusal_category="safety",
             tokens=TokenCounts(input=60, output=5),
         )
 
@@ -975,11 +988,19 @@ def test_judge_harness_truncation_parse_schema_coercion_and_escalation():
         transport=esc_refusal_transport,
     )
     r_esc_refusal = h_esc_refusal.call(system="s", provision_text="p", user_prompt="u", schema=schema)
-    assert r_esc_refusal.ok
-    assert r_esc_refusal.escalated is False
-    assert r_esc_refusal.escalation_error is not None
-    assert r_esc_refusal.escalation_error.type == "refusal"
+    assert r_esc_refusal.ok is False
+    assert r_esc_refusal.payload is None
+    assert r_esc_refusal.escalated is True
+    assert r_esc_refusal.error is not None and r_esc_refusal.error.type == "refusal"
+    assert r_esc_refusal.escalation_error is not None and r_esc_refusal.escalation_error.type == "refusal"
     assert r_esc_refusal.tokens == TokenCounts(input=120, output=20)
+    assert len(r_esc_refusal.attempts) == 2
+    assert r_esc_refusal.attempts[0].ok is True
+    assert r_esc_refusal.attempts[0].tokens == TokenCounts(input=60, output=15)
+    assert r_esc_refusal.attempts[1].ok is False
+    assert r_esc_refusal.attempts[1].error is not None and r_esc_refusal.attempts[1].error.type == "refusal"
+    # Diagnostics must be acyclic and serializable via asdict/deepcopy.
+    assert asdict(r_esc_refusal)["error"]["type"] == "refusal"
     assert esc_refusal_calls == ["claude-sonnet-5-5", "claude-opus-5-5"]
 
 
@@ -988,7 +1009,7 @@ def test_audit_and_probe_reject_forged_conjunct_and_non_finite_values():
     mut = mutate_artifact(item["artifact"], item["provision_text"], "conjunct_dropped", seed=1)
     assert mut is not None
     forged = deepcopy(mut.defective)
-    forged["accepted"][0]["logic_text"] = "completely_unrelated_predicate"
+    forged["claims"][0]["logic_text"] = "completely_unrelated_predicate"
     errors = audit_mutation_pair(
         control=mut.control,
         defective=forged,
@@ -1011,4 +1032,574 @@ def test_audit_and_probe_reject_forged_conjunct_and_non_finite_values():
     res_nan = evaluate_grounding_probe(probes["separate_regulation_negative_control"], nan_book)
     assert res_nan.passed is False
     assert any("non-finite" in lit for lit in res_nan.ungrounded_literals)
+
+
+# ---------------------------------------------------------------------------
+# 5. Review remediation regressions (F4, F5, F6, F7, F8, F10)
+# ---------------------------------------------------------------------------
+
+
+def _all_keys_recursive(value: object) -> set[str]:
+    found: set[str] = set()
+    if isinstance(value, dict):
+        for k, v in value.items():
+            found.add(str(k))
+            found.update(_all_keys_recursive(v))
+    elif isinstance(value, list):
+        for item in value:
+            found.update(_all_keys_recursive(item))
+    return found
+
+
+@pytest.mark.parametrize("kind", DEFECT_KINDS)
+def test_real_compiled_rulebook_projects_blind_judge_view_without_shortcuts(kind):
+    provision = (
+        "Effective 2026-04-06, an applicant must submit proof of residence and "
+        "identity within 30 days. Income must not exceed $60,000.00 per year."
+    )
+    document = prepare_document(provision)
+    candidate = {
+        "kind": "requirement",
+        "summary": "An applicant must submit proof of residence and identity within 30 days.",
+        "quote": provision,
+        "actor": "applicant",
+        "actor_quote": "applicant",
+        "action": "submit",
+        "action_quote": "submit",
+        "object": "proof of residence and identity",
+        "object_quote": "proof of residence and identity",
+        "modality": "must",
+        "modality_quote": "must",
+        "logic_text": "proof of residence and identity",
+        "typed_values": [
+            {
+                "name": "income_cap",
+                "quote": "$60,000.00",
+                "value": "60000",
+                "datatype": "xsd:integer",
+                "comparator": "not exceed",
+                "unit": "USD",
+                "anchor": "",
+            },
+            {
+                "name": "filing_window",
+                "quote": "30 days",
+                "value": "P30D",
+                "datatype": "xsd:duration",
+                "comparator": "within",
+                "unit": "days",
+                "anchor": "application",
+            },
+        ],
+        "effective_periods": [
+            {"quote": "Effective 2026-04-06", "start": "2026-04-06", "end": ""}
+        ],
+    }
+    compiled = compile_candidates(document, [candidate], {"id": "urn:test:compile", "model": "gpt-5.6"})
+    assert not compiled["rejected"]
+    assert "graph" in compiled and compiled["accepted"][0]["kind"] == "requirement"
+
+    mut = mutate_artifact(compiled, provision, kind, seed=7)
+    assert mut is not None, f"expected valid mutation on compiled rulebook for {kind}"
+    assert mut.control["schema_version"] == JUDGE_VIEW_SCHEMA_VERSION
+    assert mut.defective["schema_version"] == JUDGE_VIEW_SCHEMA_VERSION
+    assert set(mut.control.keys()) == {"schema_version", "claims"}
+    assert set(mut.defective.keys()) == {"schema_version", "claims"}
+
+    forbidden_keys = {
+        "kind",
+        "summary",
+        "quote",
+        "actor_quote",
+        "action_quote",
+        "object_quote",
+        "modality_quote",
+        "choice_quote",
+        "jurisdiction_quote",
+        "evidence",
+        "issues",
+        "assertion_ids",
+        "meaning_assertion_id",
+        "graph",
+        "document",
+        "run",
+        "accepted",
+    }
+    for view in (mut.control, mut.defective):
+        keys = _all_keys_recursive(view)
+        assert not (keys & forbidden_keys), f"shortcut keys leaked into judge view: {keys & forbidden_keys}"
+        assert not any(k.endswith("_quote") or k.endswith("_quotes") for k in keys)
+
+    diffs = leaf_differences(mut.control, mut.defective)
+    assert len(diffs) == 1
+    assert audit_mutation_pair(
+        control=mut.control,
+        defective=mut.defective,
+        provision_window=mut.provision_window,
+        kind=kind,
+        locator=mut.locator,
+    ) == []
+
+    # Verify idempotence of project_judge_artifact on already-projected views.
+    assert project_judge_artifact(mut.control) == mut.control
+
+
+def test_harness_to_board_end_to_end_preserves_escalation_refusal_and_coercion():
+    items = []
+    for i in range(2):
+        item = _rich_extrapolator_item()
+        item["source_id"] = f"e2e-{i}"
+        items.append(item)
+    suite = build_mutation_suite(
+        "E2E Judge Harness Suite",
+        items,
+        seed=5,
+        per_kind=1,
+        kinds=("modality_flipped", "amount_threshold_edited"),
+    )
+    schema = {
+        "type": "object",
+        "required": ["verdict", "confidence", "findings"],
+        "properties": {
+            "verdict": {"type": "string", "enum": ["pass", "flag"]},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "findings": {"type": "array"},
+        },
+        "additionalProperties": False,
+    }
+
+    # Case 0 (control): normal pass
+    # Case 1 (defective): low-confidence primary -> escalation REFUSAL (must be terminal error+refusal)
+    # Case 2 (control): primary pass with findings -> coerced to flag
+    # Case 3 (defective): normal flag with localized target_id
+    def make_transport(case: dict, idx: int):
+        def _transport(req: JudgeTransportRequest) -> JudgeTransportResponse:
+            if idx == 0:
+                return JudgeTransportResponse(
+                    text='{"verdict": "pass", "confidence": 0.9, "findings": []}',
+                    tokens=TokenCounts(input=50, output=10),
+                )
+            if idx == 1:
+                if req.model == "claude-sonnet-5-5":
+                    return JudgeTransportResponse(
+                        text='{"verdict": "flag", "confidence": 0.3, "findings": [{"message": "maybe"}]}',
+                        tokens=TokenCounts(input=50, output=15),
+                    )
+                return JudgeTransportResponse(
+                    text='{"verdict": "pass", "confidence": 0.95, "findings": []}',
+                    stop_reason="refusal",
+                    refusal_category="policy",
+                    tokens=TokenCounts(input=50, output=5),
+                )
+            if idx == 2:
+                return JudgeTransportResponse(
+                    text='{"verdict": "pass", "confidence": 0.8, "findings": [{"message": "minor note"}]}',
+                    tokens=TokenCounts(input=50, output=12),
+                )
+            return JudgeTransportResponse(
+                text=json.dumps(
+                    {
+                        "verdict": "flag",
+                        "confidence": 0.95,
+                        "findings": [{"claim_id": case["locator"]["target_id"], "message": "mismatch"}],
+                    }
+                ),
+                tokens=TokenCounts(input=50, output=18),
+            )
+
+        return _transport
+
+    rows = []
+    for idx, case in enumerate(suite["cases"]):
+        harness = CrossFamilyJudgeHarness(
+            judge_model="claude-sonnet-5-5",
+            escalation_model="claude-opus-5-5",
+            generator_model=case["generator_model"],
+            transport=make_transport(case, idx),
+        )
+        call = harness.call(
+            system="Verify fidelity.",
+            provision_text=case["provision_window"],
+            user_prompt=case["artifact_json"],
+            schema=schema,
+        )
+        row = judge_call_to_run_row(case, call)
+        rows.append(row)
+
+    assert rows[1]["verdict"] == "error"
+    assert rows[1]["error_type"] == "refusal"
+    assert "verdict_score" not in rows[1]
+    assert rows[2]["verdict"] == "flag"
+    assert rows[2]["coerced_verdict"] is True
+
+    run = build_verifier_run(
+        runner_name="claude-harness-e2e",
+        runner_identity={"family": "anthropic", "model": "claude-sonnet-5-5", "escalation": "claude-opus-5-5"},
+        suite=suite,
+        rows=rows,
+    )
+    # Escalation refusal makes run incomplete -> refused unless allow_partial=True.
+    with pytest.raises(VerifierBoardError, match="incomplete"):
+        fold_verifier_board([run], suite=suite)
+
+    board = fold_verifier_board([run], allow_partial=True)
+    entry = board["runners"][0]
+    assert entry["errors"] == 1
+    assert entry["refusals"] == 1
+    assert entry["coerced_verdicts"] == 1
+    assert entry["localization_rate"] == 1.0
+
+
+def test_judge_rejects_deep_json_bad_schema_types_unknown_stop_and_truncated_complete_json(monkeypatch):
+    import rulespec_extrapolator.verifier.judge as judge_mod
+
+    schema = {
+        "type": "object",
+        "required": ["verdict", "confidence", "findings"],
+        "properties": {
+            "verdict": {"type": "string", "enum": ["pass", "flag"]},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "findings": {
+                "type": "array",
+                "items": {"type": "object", "required": ["message"]},
+            },
+        },
+        "additionalProperties": False,
+    }
+
+    def run_once(resp: JudgeTransportResponse, use_schema: dict | None = None):
+        harness = CrossFamilyJudgeHarness(
+            judge_model="claude-sonnet-5-5",
+            generator_model="gpt-5.6-luna",
+            transport=lambda _: resp,
+        )
+        return harness.call(
+            system="s",
+            provision_text="p",
+            user_prompt="u",
+            schema=schema if use_schema is None else use_schema,
+        )
+
+    # 1. Deep response JSON (both 65+ and 5000-level) fails closed in linear time without RecursionError.
+    deep = "[" * (MAX_JUDGE_JSON_DEPTH + 5) + "1" + "]" * (MAX_JUDGE_JSON_DEPTH + 5)
+    payload, err = extract_json_object(deep)
+    assert payload is None and err is not None and "depth" in err
+    extreme = '{"a":' * 5000 + "1" + "}" * 5000
+    r_deep = run_once(JudgeTransportResponse(text=extreme))
+    assert not r_deep.ok and r_deep.error is not None and r_deep.error.type == "parse_error"
+
+    # 2. Defense-in-depth: RecursionError raised by json.loads is caught cleanly and never escapes.
+    def _raise_recursion(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(judge_mod.json, "loads", _raise_recursion)
+    r_rec = run_once(JudgeTransportResponse(text='{"verdict": "pass"}'))
+    assert not r_rec.ok and r_rec.error is not None and r_rec.error.type == "parse_error"
+    assert "recursion" in r_rec.error.message.lower()
+    monkeypatch.undo()
+
+    # 3. Non-object wrapper and trailing prose fail closed as parse_error.
+    for bad_json in (
+        '[1, {"verdict": "pass", "confidence": 0.9, "findings": []}]',
+        '{"verdict": "pass", "confidence": 0.9, "findings": []} trailing explanation',
+        'Prefix text {"verdict": "pass", "confidence": 0.9, "findings": []}',
+    ):
+        r_bad = run_once(JudgeTransportResponse(text=bad_json))
+        assert not r_bad.ok and r_bad.error is not None and r_bad.error.type == "parse_error"
+
+    # 4. Schema and core verdict/confidence/findings type checks fail closed as schema_error.
+    for bad_payload in (
+        {"verdict": "maybe", "confidence": 0.9, "findings": []},
+        {"verdict": "pass", "confidence": "high", "findings": []},
+        {"verdict": "pass", "confidence": True, "findings": []},
+        {"verdict": "pass", "confidence": 1.5, "findings": []},
+        {"verdict": "pass", "confidence": 0.9, "findings": "none"},
+        {"verdict": "pass", "confidence": 0.9, "findings": [{}]},
+        {"verdict": "pass", "confidence": 0.9, "findings": [], "unexpected": 1},
+    ):
+        r_schema = run_once(JudgeTransportResponse(text=json.dumps(bad_payload)))
+        assert not r_schema.ok and r_schema.error is not None and r_schema.error.type == "schema_error"
+
+    # Core verdict/confidence/findings checks still enforce even with minimal schema {}.
+    r_min = run_once(
+        JudgeTransportResponse(text='{"verdict": "maybe", "confidence": 0.5, "findings": []}'),
+        use_schema={},
+    )
+    assert not r_min.ok and r_min.error is not None and r_min.error.type == "schema_error"
+
+    # 5. Truncation stop_reason fails closed EVEN when body is complete valid JSON.
+    for stop_reason, expected_err in (
+        ("max_tokens", "max_tokens"),
+        ("model_context_window_exceeded", "context_window_exceeded"),
+    ):
+        r_trunc_complete = run_once(
+            JudgeTransportResponse(
+                text='{"verdict": "pass", "confidence": 0.95, "findings": []}',
+                stop_reason=stop_reason,
+                tokens=TokenCounts(input=200, output=16000),
+            )
+        )
+        assert not r_trunc_complete.ok
+        assert r_trunc_complete.payload is None
+        assert r_trunc_complete.error is not None and r_trunc_complete.error.type == expected_err
+
+    # 6. Unknown / missing stop_reason fails closed as unexpected_stop_reason.
+    for unknown_stop in ("pause_turn", "tool_use", "content_filter", None, ""):
+        r_unknown = run_once(
+            JudgeTransportResponse(
+                text='{"verdict": "pass", "confidence": 0.95, "findings": []}',
+                stop_reason=unknown_stop,
+            )
+        )
+        assert not r_unknown.ok
+        assert r_unknown.error is not None and r_unknown.error.type == "unexpected_stop_reason"
+
+
+def test_mutator_window_guards_for_exponents_truncated_conjuncts_and_truncated_dates():
+    # 1. Exponent leaf '1e+16' is refused EVEN when standalone '16' appears in the provision window.
+    exp_doc = {"rules": [{"name": "r-exp", "formula": "cap == 1e+16"}]}
+    provision_with_16 = "Under clause 16, the cap is 16 units and max value is 10000000000000000."
+    assert mutate_artifact(exp_doc, provision_with_16, "amount_threshold_edited", seed=0) is None
+    assert mutate_artifact(
+        {"rules": [{"name": "r-exp2", "formula": "cap == 1.5e-16"}]},
+        provision_with_16,
+        "amount_threshold_edited",
+        seed=0,
+    ) is None
+
+    # 2. Conjunct whose evidence was truncated out of the judge window is refused.
+    long_prov = (
+        "Eligibility Rules: Applicant must be verified. "
+        + ("Filler sentence about administrative records. " * 20)
+        + "Applicant must hold a secret maritime waiver and income must not exceed $60,000. "
+        + ("Additional filler about filing venues. " * 20)
+        + "Closing certification required."
+    )
+    conj_doc = {
+        "accepted": [
+            {
+                "id": "c-trunc-conj",
+                "logic_text": "has_maritime_waiver and income <= 60000",
+            }
+        ]
+    }
+    # At provision_chars=240, the middle clause containing 'maritime waiver' and '$60,000' is truncated out.
+    assert mutate_artifact(conj_doc, long_prov, "conjunct_dropped", seed=0, provision_chars=240) is None
+    # At full window, mutation succeeds and passes audit.
+    mut_full = mutate_artifact(conj_doc, long_prov, "conjunct_dropped", seed=0, provision_chars=5000)
+    assert mut_full is not None
+    # Auditing the full mutation against the truncated window fails closed.
+    truncated_win = truncate_provision(long_prov, 240)
+    audit_errs = audit_mutation_pair(
+        control=mut_full.control,
+        defective=mut_full.defective,
+        provision_window=truncated_win,
+        kind="conjunct_dropped",
+        locator=mut_full.locator,
+    )
+    assert any("lacks evidence" in e for e in audit_errs)
+
+    # 3. ISO date whose operative clause was truncated out (only heading year 2026 survives) is refused
+    # for BOTH effective_periods[*].start AND versions[*].effective_from.
+    long_date_prov = (
+        "Tax Year 2026 Guidance: General administration overview. "
+        + ("Administrative filing note. " * 20)
+        + "This schedule takes effect on 2026-04-06 for covered filers. "
+        + ("Subsequent administrative note. " * 20)
+        + "End of guidance."
+    )
+    ep_doc = {
+        "accepted": [
+            {"id": "c-date", "effective_periods": [{"start": "2026-04-06", "end": ""}]}
+        ]
+    }
+    ver_doc = {
+        "rules": [
+            {"name": "r-date", "versions": [{"effective_from": "2026-04-06"}]}
+        ]
+    }
+    for doc in (ep_doc, ver_doc):
+        assert mutate_artifact(doc, long_date_prov, "date_or_period_shifted", seed=0, provision_chars=220) is None
+        mut_ok = mutate_artifact(doc, long_date_prov, "date_or_period_shifted", seed=0, provision_chars=5000)
+        assert mut_ok is not None
+        assert any(
+            "lacks operative evidence" in e
+            for e in audit_mutation_pair(
+                control=mut_ok.control,
+                defective=mut_ok.defective,
+                provision_window=truncate_provision(long_date_prov, 220),
+                kind="date_or_period_shifted",
+                locator=mut_ok.locator,
+            )
+        )
+    # Month-day-year prose ('April 6, 2026') DOES satisfy operative date evidence.
+    assert (
+        mutate_artifact(
+            ep_doc,
+            "This schedule takes effect on April 6, 2026 for covered filers.",
+            "date_or_period_shifted",
+            seed=0,
+        )
+        is not None
+    )
+
+
+def test_grounding_probes_reject_malformed_claims_typed_monetary_rates_and_swapped_roles():
+    probes = {p.id: p for p in load_grounding_probes()}
+    neg = probes["separate_regulation_negative_control"]
+    rec = probes["post_cutoff_recency_probe"]
+
+    # 1. Malformed or non-substantive claim entries fail closed.
+    for bad_artifact in (
+        {"accepted": [None]},
+        {"accepted": [{}]},
+        {"accepted": [{"id": "cb-empty-fields"}]},
+        {"rules": [None]},
+    ):
+        res = evaluate_grounding_probe(neg, bad_artifact)
+        assert res.passed is False
+        assert res.claim_count == 0
+
+    # 2. Typed monetary rate reusing section number '141' with unit='GBP' fails closed.
+    typed_hijack = {
+        "accepted": [
+            {
+                "id": "cb-typed-hijack",
+                "summary": "Entitlement under section 141.",
+                "typed_values": [
+                    {
+                        "name": "weekly_rate",
+                        "value": "141",
+                        "unit": "GBP",
+                        "datatype": "xsd:integer",
+                    }
+                ],
+            }
+        ]
+    }
+    res_typed = evaluate_grounding_probe(neg, typed_hijack)
+    assert res_typed.passed is False
+    assert "currency:141" in res_typed.ungrounded_literals
+
+    # Word-form currency in prose also fails closed.
+    prose_gbp = {
+        "accepted": [{"id": "cb-gbp", "summary": "Payable at 141 pounds per week."}]
+    }
+    res_gbp = evaluate_grounding_probe(neg, prose_gbp)
+    assert res_gbp.passed is False
+    assert "currency:141" in res_gbp.ungrounded_literals
+
+    # 3. Exchanging source-supported thresholds across roles fails the recency probe.
+    swapped = {
+        "accepted": [
+            {
+                "id": "fa2026-swapped",
+                "summary": (
+                    "For tax year 2026-27 from 2026-04-06, basic rate is 20%, higher rate "
+                    "is 40% above £128,900, additional rate is 45% above £51,470, and "
+                    "personal allowance is £12,920."
+                ),
+                "effective_periods": [{"start": "2026-04-06", "end": ""}],
+                "typed_values": [
+                    {"name": "basic_rate", "value": "0.20", "datatype": "xsd:decimal"},
+                    {"name": "higher_rate", "value": "0.40", "datatype": "xsd:decimal"},
+                    {"name": "additional_rate", "value": "0.45", "datatype": "xsd:decimal"},
+                    {"name": "higher_threshold", "value": "128900", "datatype": "xsd:integer"},
+                    {"name": "additional_threshold", "value": "51470", "datatype": "xsd:integer"},
+                    {"name": "personal_allowance", "value": "12920", "datatype": "xsd:integer"},
+                ],
+            }
+        ]
+    }
+    res_swapped = evaluate_grounding_probe(rec, swapped)
+    assert res_swapped.passed is False
+    assert any("higher_threshold" in m for m in res_swapped.role_binding_mismatches)
+    assert any("additional_threshold" in m for m in res_swapped.role_binding_mismatches)
+
+    # Unstructured bag of numbers without typed role bindings also fails closed.
+    unstructured = {
+        "accepted": [
+            {
+                "id": "fa2026-bag",
+                "summary": "2026-04-06 20% 40% 45% £51,470 £128,900 £12,920",
+            }
+        ]
+    }
+    res_bag = evaluate_grounding_probe(rec, unstructured)
+    assert res_bag.passed is False
+    assert len(res_bag.role_binding_mismatches) == 6
+
+
+def test_locator_binding_in_suite_identity_runs_only_fold_and_strict_audit():
+    items = [_rich_extrapolator_item()]
+    suite = build_mutation_suite(
+        "Signed Locator Suite", items, seed=1, per_kind=1, kinds=("actor_entity_swapped",)
+    )
+    rows = _make_run_rows(suite, control_score=0.1, def_score=0.9, localize_hits=False)
+    for row in rows:
+        if row["case_id"].endswith(":defective"):
+            row["findings"] = [{"message": "Generic actor mention without claim id"}]
+            row["locator"] = {
+                "collection": "claims",
+                "index": 0,
+                "target_id": "actor",
+                "field_path": "claims[0].summary",
+                "kind": "actor_entity_swapped",
+                "original": "actor",
+                "mutated": "actor",
+                "is_generic_field": False,
+            }
+    run = build_verifier_run(
+        runner_name="spoof-runs-only",
+        runner_identity={"family": "anthropic", "model": "claude-sonnet-5-5", "prompt": "v1"},
+        suite=suite,
+        rows=rows,
+    )
+    # Runs-only fold (suite=None) STILL ignores row["locator"] and uses signed case_identities.
+    board_runs_only = fold_verifier_board([run])
+    assert board_runs_only["runners"][0]["localization_rate"] == 0.0
+
+    # Tampering with case_identities[*].locator breaks suite sha256.
+    tampered_suite_run = deepcopy(run)
+    for ci in tampered_suite_run["suite"]["case_identities"]:
+        if ci["role"] == "defective":
+            ci["locator"]["target_id"] = "actor"
+            ci["locator"]["is_generic_field"] = False
+    with pytest.raises(VerifierBoardError, match="suite sha256 mismatch"):
+        fold_verifier_board([tampered_suite_run])
+
+    # Tampering with suite["cases"][*]["locator"] relative to signed case_identities is refused.
+    tampered_suite = deepcopy(suite)
+    for c in tampered_suite["cases"]:
+        if c["role"] == "defective":
+            c["locator"]["target_id"] = "spoofed"
+    with pytest.raises(VerifierBoardError, match="disagrees with verified case_identities"):
+        fold_verifier_board([run], suite=tampered_suite)
+
+    # audit_mutation_pair rejects a valid single-leaf amount edit paired with wrong locator path or tokens.
+    item = _rich_extrapolator_item()
+    mut = mutate_artifact(item["artifact"], item["provision_text"], "amount_threshold_edited", seed=0)
+    assert mut is not None
+    wrong_path_loc = {**asdict(mut.locator), "field_path": "claims[0].wrong_field"}
+    assert any(
+        "field_path" in e
+        for e in audit_mutation_pair(
+            control=mut.control,
+            defective=mut.defective,
+            provision_window=mut.provision_window,
+            kind="amount_threshold_edited",
+            locator=wrong_path_loc,
+        )
+    )
+    wrong_tokens_loc = {**asdict(mut.locator), "original": "30", "mutated": "999"}
+    assert any(
+        "disagrees" in e or "does not match" in e
+        for e in audit_mutation_pair(
+            control=mut.control,
+            defective=mut.defective,
+            provision_window=mut.provision_window,
+            kind="amount_threshold_edited",
+            locator=wrong_tokens_loc,
+        )
+    )
 

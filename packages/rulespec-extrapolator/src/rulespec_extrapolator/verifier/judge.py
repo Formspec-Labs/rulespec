@@ -7,9 +7,11 @@ Enforces three invariants for model-based fidelity verification:
 2. Head+tail provision truncation: long provisions are truncated with an exact
    2/3 head and 1/3 tail split so both operative openings and closing boundary
    or exception clauses remain visible to the judge.
-3. Fail-closed refusals and truncation: ``stop_reason == "refusal"`` returns a
-   named ``refusal`` error with ``payload=None``, zero silent model-swap
-   fallback, and zero escalation, even if response text parses as JSON.
+3. Fail-closed refusals, truncation, and schema validation: any observed safety
+   refusal (on either primary or escalation calls) is terminal (``ok=False``,
+   ``payload=None``) with zero silent model-swap fallback; truncated or
+   unexpected stop reasons always fail closed; responses are depth-bounded and
+   validated against the declared JSON schema.
 """
 from __future__ import annotations
 
@@ -18,17 +20,22 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 import math
+import re
 from typing import Any
 
 DEFAULT_PROVISION_CHARS = 24_000
 DEFAULT_MAX_TOKENS = 16_000
 DEFAULT_ESCALATE_BELOW = 0.6
+MAX_JUDGE_JSON_DEPTH = 64
 TRUNCATION_NOTE = "\n\n[... provision window truncated for judge token budget ...]\n\n"
 
+SUCCESS_STOP_REASONS: frozenset[str] = frozenset({"end_turn", "stop"})
 TRUNCATION_STOP_REASONS: dict[str, str] = {
     "max_tokens": "max_tokens",
     "model_context_window_exceeded": "context_window_exceeded",
 }
+
+_JSON_STRUCTURE_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"?|[\[\]{}]')
 
 
 def model_family(model: str | None) -> str:
@@ -88,7 +95,8 @@ def truncate_provision(
 
     Boundary inequalities, exceptions, and effective-date clauses frequently
     appear at the end of a provision; a head-only slice hides them from the
-    verifier.
+    verifier. When ``max_chars`` leaves no room for ``TRUNCATION_NOTE``
+    (``budget <= 0``), returns the leading ``max_chars`` characters.
     """
     if text is None:
         return ""
@@ -98,9 +106,7 @@ def truncate_provision(
     if budget <= 0:
         return text[:max_chars]
     head = budget * 2 // 3
-    tail = budget - head
-    if tail == 0:
-        return text[:head] + TRUNCATION_NOTE
+    tail = budget - head  # Always >= 1 for any budget >= 1.
     return text[:head] + TRUNCATION_NOTE + text[-tail:]
 
 
@@ -161,6 +167,7 @@ class JudgeCall:
     provision_window: str = ""
     escalation_error: JudgeError | None = None
     coerced_verdict: bool = False
+    attempts: tuple[JudgeCall, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -190,38 +197,151 @@ def _reject_constant(token: str) -> Any:
     raise ValueError(f"disallowed JSON constant: {token!r}")
 
 
-def extract_json_object(text: str | None) -> dict[str, Any] | None:
-    """Parse a strict JSON object (rejecting duplicate keys and NaN/Infinity)."""
-    if not text:
-        return None
-    candidate = text.strip()
-    if candidate.startswith("```"):
-        stripped = candidate.strip("`")
-        newline = stripped.find("\n")
-        if newline != -1 and " " not in stripped[:newline]:
-            stripped = stripped[newline + 1 :]
-        candidate = stripped.strip()
+def _exceeds_json_depth(text: str, max_depth: int = MAX_JUDGE_JSON_DEPTH) -> bool:
+    depth = 0
+    for match in _JSON_STRUCTURE_RE.finditer(text):
+        token = match.group()
+        if token in ("[", "{"):
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif token in ("]", "}"):
+            depth = max(depth - 1, 0)
+    return False
 
-    def _loads(raw: str) -> dict[str, Any] | None:
-        try:
-            parsed = json.loads(
-                raw,
-                object_pairs_hook=_pairs_without_duplicates,
-                parse_float=_finite_float,
-                parse_constant=_reject_constant,
-            )
-        except (ValueError, TypeError):
-            return None
-        return parsed if isinstance(parsed, dict) else None
 
-    direct = _loads(candidate)
-    if direct is not None:
-        return direct
-    start = candidate.find("{")
-    end = candidate.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        return _loads(candidate[start : end + 1])
-    return None
+def _unwrap_single_fence(candidate: str) -> str:
+    if not candidate.startswith("```"):
+        return candidate
+    lines = candidate.splitlines()
+    if len(lines) >= 2 and lines[-1].strip() == "```":
+        header = lines[0][3:].strip()
+        if not header or " " not in header:
+            return "\n".join(lines[1:-1]).strip()
+    return candidate
+
+
+def extract_json_object(
+    text: str | None,
+    *,
+    max_depth: int = MAX_JUDGE_JSON_DEPTH,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse a strict, depth-bounded JSON object.
+
+    Returns ``(payload, error_reason)``. Accepts only a complete JSON object
+    (optionally wrapped in a single markdown code fence), refusing duplicate
+    keys, non-finite numbers, excessive container nesting, and trailing prose.
+    """
+    if not text or not text.strip():
+        return None, "judge response was empty"
+    candidate = _unwrap_single_fence(text.strip())
+    if _exceeds_json_depth(candidate, max_depth=max_depth):
+        return None, f"judge JSON response exceeds maximum nesting depth {max_depth}"
+    try:
+        parsed = json.loads(
+            candidate,
+            object_pairs_hook=_pairs_without_duplicates,
+            parse_float=_finite_float,
+            parse_constant=_reject_constant,
+        )
+    except RecursionError:
+        return None, "judge JSON nesting exhausted interpreter recursion limit"
+    except (ValueError, TypeError) as exc:
+        return None, f"judge response was not valid strict JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return None, "judge response must be a JSON object"
+    return parsed, None
+
+
+def _matches_schema_type(value: Any, expected: str) -> bool:
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        )
+    return True
+
+
+def _validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
+    """Validate ``value`` against the supported JSON Schema subset."""
+    errors: list[str] = []
+    expected_type = schema.get("type")
+    if isinstance(expected_type, str):
+        if not _matches_schema_type(value, expected_type):
+            return [f"{path}: expected type {expected_type}, got {type(value).__name__}"]
+    elif isinstance(expected_type, list):
+        if not any(_matches_schema_type(value, t) for t in expected_type if isinstance(t, str)):
+            return [f"{path}: value does not match allowed types {expected_type}"]
+
+    if "enum" in schema and not any(
+        (type(value) is bool) == (type(opt) is bool) and value == opt
+        for opt in schema["enum"]
+    ):
+        errors.append(f"{path}: value {value!r} is not in enum {schema['enum']!r}")
+
+    if isinstance(value, str):
+        min_len = schema.get("minLength")
+        if isinstance(min_len, int) and not isinstance(min_len, bool) and len(value) < min_len:
+            errors.append(f"{path}: string length {len(value)} < minLength {min_len}")
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        maximum = schema.get("maximum")
+        if (
+            isinstance(minimum, (int, float))
+            and not isinstance(minimum, bool)
+            and float(value) < float(minimum)
+        ):
+            errors.append(f"{path}: value {value} < minimum {minimum}")
+        if (
+            isinstance(maximum, (int, float))
+            and not isinstance(maximum, bool)
+            and float(value) > float(maximum)
+        ):
+            errors.append(f"{path}: value {value} > maximum {maximum}")
+
+    if isinstance(value, dict):
+        required = schema.get("required", [])
+        if isinstance(required, list):
+            for key in required:
+                if key not in value:
+                    errors.append(f"{path}: missing required key {key!r}")
+        props = schema.get("properties", {})
+        if isinstance(props, dict):
+            for key, subschema in props.items():
+                if key in value and isinstance(subschema, dict):
+                    errors.extend(_validate_schema(value[key], subschema, f"{path}.{key}"))
+            if schema.get("additionalProperties") is False:
+                extra = sorted(set(value) - set(props))
+                if extra:
+                    errors.append(f"{path}: unexpected additional properties {extra}")
+
+    if isinstance(value, list):
+        min_items = schema.get("minItems")
+        max_items = schema.get("maxItems")
+        if isinstance(min_items, int) and not isinstance(min_items, bool) and len(value) < min_items:
+            errors.append(f"{path}: array length {len(value)} < minItems {min_items}")
+        if isinstance(max_items, int) and not isinstance(max_items, bool) and len(value) > max_items:
+            errors.append(f"{path}: array length {len(value)} > maxItems {max_items}")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(value):
+                errors.extend(_validate_schema(item, item_schema, f"{path}[{idx}]"))
+
+    return errors
 
 
 def coerce_pass_with_findings(payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -257,9 +377,10 @@ def _payload_confidence(payload: dict[str, Any] | None) -> float | None:
 class CrossFamilyJudgeHarness:
     """Fail-closed cross-family judge harness with injectable transport.
 
-    Refusals (``stop_reason == "refusal"``) never swap to another model and
-    never escalate: rerouting declined provisions to a different model would
-    introduce hidden selection bias on exactly the declined subset.
+    Any safety refusal (``stop_reason == "refusal"``) — whether on the primary
+    call or on an escalation call — is terminal for the judged case
+    (``ok=False``, ``payload=None``), preserving all attempt diagnostics and
+    token counts with zero silent model-swap fallback.
     """
 
     def __init__(
@@ -343,8 +464,10 @@ class CrossFamilyJudgeHarness:
             user_prompt=user_prompt,
             schema=schema,
         )
+        first_attempt = deepcopy(first)
         # Never escalate or silently swap models on refusal or any other error.
         if not first.ok:
+            first.attempts = (first_attempt,)
             return first
 
         confidence = _payload_confidence(first.payload)
@@ -356,6 +479,7 @@ class CrossFamilyJudgeHarness:
             and self.escalation_model != self.judge_model
         )
         if not should_escalate:
+            first.attempts = (first_attempt,)
             return first
 
         assert self.escalation_model is not None
@@ -369,6 +493,7 @@ class CrossFamilyJudgeHarness:
                 type="cross_family_guard",
                 message=esc_cross_problem,
             )
+            first.attempts = (first_attempt,)
             return first
 
         second = self._one_call(
@@ -378,15 +503,33 @@ class CrossFamilyJudgeHarness:
             user_prompt=user_prompt,
             schema=schema,
         )
+        second_attempt = deepcopy(second)
+        combined_tokens = first.tokens + second.tokens
         if not second.ok:
-            first.tokens = first.tokens + second.tokens
+            # Any observed safety refusal (primary OR escalation) is terminal for
+            # the judged case so the board never scores a declined case as usable.
+            if second.error is not None and second.error.type == "refusal":
+                return JudgeCall(
+                    payload=None,
+                    model=self.escalation_model,
+                    escalated=True,
+                    tokens=combined_tokens,
+                    error=second.error,
+                    raw_text=second.raw_text,
+                    provision_window=window,
+                    escalation_error=second.error,
+                    attempts=(first_attempt, second_attempt),
+                )
+            first.tokens = combined_tokens
             first.escalation_error = second.error or JudgeError(
                 type="unknown",
                 message="escalation call failed",
             )
+            first.attempts = (first_attempt, second_attempt)
             return first
         second.escalated = True
-        second.tokens = first.tokens + second.tokens
+        second.tokens = combined_tokens
+        second.attempts = (first_attempt, second_attempt)
         return second
 
     def _one_call(
@@ -421,8 +564,11 @@ class CrossFamilyJudgeHarness:
                 provision_window=provision_window,
             )
 
-        stop_reason = response.stop_reason
-        if stop_reason == "refusal":
+        raw_stop = response.stop_reason
+        normalized_stop = (
+            raw_stop.strip().lower() if isinstance(raw_stop, str) and raw_stop.strip() else None
+        )
+        if normalized_stop == "refusal":
             # Safety decline carries no verdict even if its body parses as JSON.
             # Fail closed with zero model-swap fallback and zero escalation.
             suffix = (
@@ -443,24 +589,19 @@ class CrossFamilyJudgeHarness:
                 provision_window=provision_window,
             )
 
-        payload = extract_json_object(response.text)
-        required = schema.get("required", [])
-        missing = (
-            [key for key in required if key not in payload]
-            if payload is not None
-            else None
-        )
-        truncation = TRUNCATION_STOP_REASONS.get(stop_reason or "")
-        if truncation and (payload is None or missing):
+        truncation = TRUNCATION_STOP_REASONS.get(normalized_stop or "")
+        if truncation is not None:
+            # A truncated reply was cut off before completion and never qualifies
+            # as a complete verdict, even if partial text happens to parse.
             if truncation == "max_tokens":
                 message = (
                     f"judge reply hit the {self.max_tokens}-token output budget "
-                    f"before its JSON closed ({response.tokens.output} output tokens)"
+                    f"({response.tokens.output} output tokens)"
                 )
             else:
                 message = (
-                    "judge reply stopped at the model context window before its "
-                    f"JSON closed ({response.tokens.input} input tokens)"
+                    "judge reply stopped at the model context window "
+                    f"({response.tokens.input} input tokens)"
                 )
             return JudgeCall(
                 payload=None,
@@ -472,6 +613,21 @@ class CrossFamilyJudgeHarness:
                 provision_window=provision_window,
             )
 
+        if normalized_stop not in SUCCESS_STOP_REASONS:
+            return JudgeCall(
+                payload=None,
+                model=model,
+                escalated=False,
+                tokens=response.tokens,
+                error=JudgeError(
+                    type="unexpected_stop_reason",
+                    message=f"judge reply ended with non-terminal stop_reason {raw_stop!r}",
+                ),
+                raw_text=response.text or None,
+                provision_window=provision_window,
+            )
+
+        payload, parse_error = extract_json_object(response.text)
         if payload is None:
             return JudgeCall(
                 payload=None,
@@ -480,13 +636,14 @@ class CrossFamilyJudgeHarness:
                 tokens=response.tokens,
                 error=JudgeError(
                     type="parse_error",
-                    message="judge response was not a valid strict JSON object",
+                    message=parse_error or "judge response was not a valid strict JSON object",
                 ),
                 raw_text=response.text,
                 provision_window=provision_window,
             )
 
-        if missing:
+        schema_errors = _validate_schema(payload, schema)
+        if schema_errors:
             return JudgeCall(
                 payload=None,
                 model=model,
@@ -494,7 +651,71 @@ class CrossFamilyJudgeHarness:
                 tokens=response.tokens,
                 error=JudgeError(
                     type="schema_error",
-                    message=f"judge response missing required keys: {missing}",
+                    message="; ".join(schema_errors),
+                ),
+                raw_text=response.text,
+                provision_window=provision_window,
+            )
+
+        # Even if a caller passes a minimal schema, validate core verdict fields
+        # when present so malformed verdicts/confidences/findings never pass.
+        if "verdict" in payload and payload["verdict"] not in {"pass", "flag"}:
+            return JudgeCall(
+                payload=None,
+                model=model,
+                escalated=False,
+                tokens=response.tokens,
+                error=JudgeError(
+                    type="schema_error",
+                    message=f"invalid judge verdict {payload['verdict']!r}; expected 'pass' or 'flag'",
+                ),
+                raw_text=response.text,
+                provision_window=provision_window,
+            )
+        if "confidence" in payload:
+            conf = _payload_confidence(payload)
+            if conf is None or not (0.0 <= conf <= 1.0):
+                return JudgeCall(
+                    payload=None,
+                    model=model,
+                    escalated=False,
+                    tokens=response.tokens,
+                    error=JudgeError(
+                        type="schema_error",
+                        message=f"invalid judge confidence {payload['confidence']!r}; expected finite float in [0, 1]",
+                    ),
+                    raw_text=response.text,
+                    provision_window=provision_window,
+                )
+        if "verdict_score" in payload:
+            raw_vs = payload["verdict_score"]
+            if (
+                isinstance(raw_vs, bool)
+                or not isinstance(raw_vs, (int, float))
+                or not math.isfinite(float(raw_vs))
+                or not (0.0 <= float(raw_vs) <= 1.0)
+            ):
+                return JudgeCall(
+                    payload=None,
+                    model=model,
+                    escalated=False,
+                    tokens=response.tokens,
+                    error=JudgeError(
+                        type="schema_error",
+                        message=f"invalid judge verdict_score {raw_vs!r}; expected finite float in [0, 1]",
+                    ),
+                    raw_text=response.text,
+                    provision_window=provision_window,
+                )
+        if "findings" in payload and not isinstance(payload["findings"], list):
+            return JudgeCall(
+                payload=None,
+                model=model,
+                escalated=False,
+                tokens=response.tokens,
+                error=JudgeError(
+                    type="schema_error",
+                    message=f"invalid judge findings type {type(payload['findings']).__name__}; expected list",
                 ),
                 raw_text=response.text,
                 provision_window=provision_window,
