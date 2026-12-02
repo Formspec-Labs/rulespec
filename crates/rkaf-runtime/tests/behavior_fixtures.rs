@@ -119,6 +119,16 @@ fn cascade_modifying_propagates_descendants() {
     assert_passes("cascade-closure-modifying-propagates-descendants");
 }
 
+#[test]
+fn cascade_additive_malformed_period_errors_loudly() {
+    assert_passes("cascade-closure-additive-malformed-period-negative");
+}
+
+#[test]
+fn cascade_additive_mixed_urn_and_display_citation_prunes_descendant() {
+    assert_passes("cascade-closure-additive-mixed-urn-display");
+}
+
 // ─── UsageEligibility reducer ──────────────────────────────────────────
 
 #[test]

@@ -44,6 +44,7 @@ impl Runtime {
 
         match contract {
             "rkaf:CascadeClosureV1" => cascade::evaluate(test_case, &graph),
+            "rkaf:CascadeClosureScopedV1" => cascade::evaluate_scoped(test_case, &graph),
             "rkaf:UsageEligibilityReducer" => reducer::evaluate(test_case, &graph),
             "rkaf:BridgeContractRule" => bridge::evaluate(test_case, &graph),
             "rkaf:PointInTimeException" => pit::evaluate(test_case, &graph),

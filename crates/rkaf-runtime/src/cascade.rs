@@ -172,34 +172,47 @@ const CASCADE_EDGES: &[&str] = &[
     "rkaf:assertsSubject",
 ];
 
-pub fn evaluate(test_case: &Value, graph: &Graph) -> Result<Verdict, RuntimeError> {
-    let seed = test_case
+fn parse_cascade_as_of(
+    test_case: &Value,
+) -> Result<Option<DateTime<FixedOffset>>, RuntimeError> {
+    let as_of_raw = test_case.get("rkaf:cascadeAsOf").and_then(Value::as_str);
+    match as_of_raw {
+        Some(s) => Ok(Some(parse_rfc3339(s).map_err(|e| {
+            RuntimeError::MalformedTestCase(format!(
+                "rkaf:cascadeAsOf value {s:?} is not valid RFC-3339: {e}"
+            ))
+        })?)),
+        None => Ok(None),
+    }
+}
+
+fn cascade_seed(test_case: &Value) -> Result<&str, RuntimeError> {
+    test_case
         .get("rkaf:cascadeSeed")
         .and_then(Value::as_str)
         .ok_or_else(|| {
             RuntimeError::MalformedTestCase(
-                "CascadeClosureV1 fixture missing rkaf:cascadeSeed".into(),
+                "CascadeClosure fixture missing rkaf:cascadeSeed".into(),
             )
-        })?;
+        })
+}
 
-    // Per spec §2.2: closure is scoped to active/adopted state. Two
-    // exclusions apply:
-    //   (a) consumerLifecycleState ∈ {staleForCurrentUse, retired,
-    //       withdrawn} excludes the node.
-    //   (b) If the fixture carries `rkaf:cascadeAsOf` (an xsd:dateTime),
-    //       nodes whose attached EffectivePeriod does not contain that
-    //       timestamp are excluded too.
-    let as_of_raw = test_case.get("rkaf:cascadeAsOf").and_then(Value::as_str);
-    let as_of = match as_of_raw {
-        Some(s) => Some(parse_rfc3339(s).map_err(|e| {
-            RuntimeError::MalformedTestCase(format!(
-                "rkaf:cascadeAsOf value {s:?} is not valid RFC-3339: {e}"
-            ))
-        })?),
-        None => None,
-    };
-    let scope = parse_cascade_scope(test_case, seed, graph)?;
-    let affected = closure_with_scope(seed, as_of.as_ref(), scope, graph)?;
+/// Evaluate unscoped `rkaf:CascadeClosureV1` (`spec/rkaf-behavior.md` §2.2–§2.6).
+///
+/// Refuses `cascadeContext` on unscoped `rkaf:CascadeClosureV1` fixtures so
+/// partner runtimes implementing §2.2 always obtain identical affected sets.
+pub fn evaluate(test_case: &Value, graph: &Graph) -> Result<Verdict, RuntimeError> {
+    if let Some(ctx) = test_case.get("cascadeContext") {
+        if !ctx.is_null() {
+            return Err(RuntimeError::MalformedTestCase(
+                "cascadeContext requires rkaf:behaviorContract \"rkaf:CascadeClosureScopedV1\""
+                    .into(),
+            ));
+        }
+    }
+    let seed = cascade_seed(test_case)?;
+    let as_of = parse_cascade_as_of(test_case)?;
+    let affected = closure(seed, as_of.as_ref(), graph)?;
 
     let mut affected_vec: Vec<Value> = affected.into_iter().map(Value::String).collect();
     affected_vec.sort_by(|a, b| a.as_str().unwrap_or("").cmp(b.as_str().unwrap_or("")));
@@ -207,6 +220,31 @@ pub fn evaluate(test_case: &Value, graph: &Graph) -> Result<Verdict, RuntimeErro
     Ok(Verdict::new(json!({
         "affectedSet": affected_vec,
         "algorithm": "rkaf:CascadeClosureV1"
+    })))
+}
+
+/// Evaluate amendment-scoped `rkaf:CascadeClosureScopedV1` (`spec/rkaf-behavior.md` §2.7).
+///
+/// Requires `cascadeContext` specifying the amendment operation (and optional
+/// `targetCitation`, defaulting to the seed node's citation). Temporal active
+/// validation runs before additive citation pruning so malformed effective
+/// periods never fail open.
+pub fn evaluate_scoped(test_case: &Value, graph: &Graph) -> Result<Verdict, RuntimeError> {
+    let seed = cascade_seed(test_case)?;
+    let as_of = parse_cascade_as_of(test_case)?;
+    let scope = parse_cascade_scope(test_case, seed, graph)?.ok_or_else(|| {
+        RuntimeError::MalformedTestCase(
+            "rkaf:CascadeClosureScopedV1 requires a non-null cascadeContext".into(),
+        )
+    })?;
+    let affected = closure_with_scope(seed, as_of.as_ref(), Some(scope), graph)?;
+
+    let mut affected_vec: Vec<Value> = affected.into_iter().map(Value::String).collect();
+    affected_vec.sort_by(|a, b| a.as_str().unwrap_or("").cmp(b.as_str().unwrap_or("")));
+
+    Ok(Verdict::new(json!({
+        "affectedSet": affected_vec,
+        "algorithm": "rkaf:CascadeClosureScopedV1"
     })))
 }
 
@@ -253,6 +291,12 @@ pub fn closure_with_scope(
     while let Some(current) = queue.pop_front() {
         for predicate in CASCADE_EDGES {
             for incoming in graph.incoming(&current, predicate) {
+                // Validate temporal/lifecycle state BEFORE additive citation
+                // pruning so malformed or dangling EffectivePeriod references
+                // always yield MalformedTestCase (spec/rkaf-behavior.md §2.7).
+                if !is_active(incoming, as_of, graph)? {
+                    continue;
+                }
                 if let Some(cascade_scope) = scope {
                     if cascade_scope.operation.is_additive() {
                         let citations = node_citations(incoming);
@@ -267,9 +311,6 @@ pub fn closure_with_scope(
                             continue;
                         }
                     }
-                }
-                if !is_active(incoming, as_of, graph)? {
-                    continue;
                 }
                 if let Some(id) = incoming.get("@id").and_then(Value::as_str) {
                     if visited.insert(id.to_string()) {
@@ -663,26 +704,33 @@ mod tests {
         let graph = Graph::from_payload(&payload).unwrap();
         let case = json!({
             "@type": "rkaf:BehaviorTestCase",
-            "rkaf:behaviorContract": "rkaf:CascadeClosureV1",
+            "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
             "rkaf:cascadeSeed": "sec-2015",
             "cascadeContext": { "operation": "insert-after" },
             "rkaf:input": payload
         });
-        let verdict = evaluate(&case, &graph).unwrap();
+        let verdict = evaluate_scoped(&case, &graph).unwrap();
+        assert_eq!(verdict.output["algorithm"], json!("rkaf:CascadeClosureScopedV1"));
         assert_eq!(
             verdict.output["affectedSet"],
             json!(["rule-exact", "sec-2015", "wp-exact"])
         );
 
+        // Unscoped CascadeClosureV1 refuses cascadeContext so partner parity is preserved.
+        assert!(matches!(
+            evaluate(&case, &graph),
+            Err(RuntimeError::MalformedTestCase(_))
+        ));
+
         let bad = json!({
             "@type": "rkaf:BehaviorTestCase",
-            "rkaf:behaviorContract": "rkaf:CascadeClosureV1",
+            "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
             "rkaf:cascadeSeed": "sec-2015",
             "cascadeContext": { "operation": "unknown-op" },
             "rkaf:input": payload
         });
         assert!(matches!(
-            evaluate(&bad, &graph),
+            evaluate_scoped(&bad, &graph),
             Err(RuntimeError::MalformedTestCase(_))
         ));
     }

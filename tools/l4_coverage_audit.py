@@ -30,6 +30,7 @@ LATTICE = [
 CONTRACTS = {
     "rkaf:UsageEligibilityReducer",
     "rkaf:CascadeClosureV1",
+    "rkaf:CascadeClosureScopedV1",
     "rkaf:BridgeContractRule",
     "rkaf:PointInTimeException",
     "rkaf:ConceptResolutionWithConflict",
@@ -348,7 +349,7 @@ def main() -> int:
             collect_bridge_rule(doc, bridge_by_rule, bridge_extras)
         elif contract == "rkaf:UsageEligibilityReducer":
             collect_reducer_branch(doc, reducer_branches)
-        elif contract == "rkaf:CascadeClosureV1":
+        elif contract in ("rkaf:CascadeClosureV1", "rkaf:CascadeClosureScopedV1"):
             collect_cascade_edges(doc, cascade_edges)
             cascade_as_of = cascade_as_of or isinstance(doc.get("rkaf:cascadeAsOf"), str)
         elif contract == "rkaf:PointInTimeException":

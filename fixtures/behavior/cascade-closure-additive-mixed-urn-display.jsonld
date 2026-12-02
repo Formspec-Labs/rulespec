@@ -1,0 +1,52 @@
+{
+  "@context": "../../context/rkaf-context.jsonld",
+  "@id": "urn:rkaf:fixture:beh:casc-additive-mixed-urn:case1",
+  "@type": "rkaf:BehaviorTestCase",
+  "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
+  "rkaf:cascadeSeed": "urn:rkaf:fixture:casc:cfr-40-60",
+  "cascadeContext": {
+    "operation": "add-end",
+    "targetCitation": "40 CFR 60"
+  },
+  "rkaf:rationale": "Display target citation '40 CFR 60' and canonical US CFR regulatory URNs ('urn:rkaf:us:cfr:40:60' and 'urn:rkaf:us:cfr:40:60.1') parse onto one structured key so additive edits keep exact-scope URN rules impacted while pruning strictly nested URN descendants.",
+  "rkaf:input": {
+    "@graph": [
+      {
+        "@id": "urn:rkaf:fixture:casc:cfr-40-60",
+        "@type": "rkaf:Artifact",
+        "rkaf:hasArtifactIdentifier": "https://www.govinfo.gov/app/details/CFR-2024-title40-vol7/CFR-2024-title40-vol7-part60",
+        "rkaf:artifactIdentifierScheme": "rkaf:urn-persistent",
+        "rkaf:hasRegulatoryIdentifier": "urn:rkaf:us:cfr:40:60",
+        "rkaf:regulatoryIdentifierScheme": "rkaf:us-cfr"
+      },
+      {
+        "@id": "urn:rkaf:fixture:casc:rule-part-60",
+        "@type": "rkaf:Assertion",
+        "rkaf:hasRegulatoryIdentifier": "urn:rkaf:us:cfr:40:60",
+        "rkaf:assertionOrigin": "rkaf:humanAsserted",
+        "rkaf:epistemicBasis": "rkaf:editorialAssertion",
+        "rkaf:derivedFromFragment": "urn:rkaf:fixture:casc:cfr-40-60"
+      },
+      {
+        "@id": "urn:rkaf:fixture:casc:rule-sec-60-1",
+        "@type": "rkaf:Assertion",
+        "rkaf:hasRegulatoryIdentifier": "urn:rkaf:us:cfr:40:60.1",
+        "rkaf:assertionOrigin": "rkaf:humanAsserted",
+        "rkaf:epistemicBasis": "rkaf:editorialAssertion",
+        "rkaf:derivedFromFragment": "urn:rkaf:fixture:casc:cfr-40-60"
+      },
+      {
+        "@id": "urn:rkaf:fixture:casc:wp-sec-60-1",
+        "@type": "rkaf:GeneratedWorkProduct",
+        "rkaf:justifiedByAssertion": "urn:rkaf:fixture:casc:rule-sec-60-1"
+      }
+    ]
+  },
+  "rkaf:expectedOutput": {
+    "affectedSet": [
+      "urn:rkaf:fixture:casc:cfr-40-60",
+      "urn:rkaf:fixture:casc:rule-part-60"
+    ],
+    "algorithm": "rkaf:CascadeClosureScopedV1"
+  }
+}

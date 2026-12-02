@@ -40,7 +40,8 @@ pub use admission::{
 pub use cascade::CascadeScope;
 #[doc(inline)]
 pub use citation_scope::{
-    is_ancestor, normalize_citation, op_affects_citation, AmendmentOperation,
+    is_ancestor, normalize_citation, op_affects_citation, parse_citation, AmendmentOperation,
+    ParsedCitation,
 };
 pub use errors::RuntimeError;
 pub use graph::Graph;

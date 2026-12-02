@@ -258,7 +258,19 @@ The graph is finite. The visited set prevents revisiting. **Cycles are not norma
 { affectedSet: ["<@id>", ...], algorithm: "rkaf:CascadeClosureV1" }
 ```
 
-`affectedSet` is an unordered set INCLUDING the seed; the test harness compares as a set. The algorithm IRI is required for L4 verdicts.
+`affectedSet` is an unordered set INCLUDING the seed; the test harness compares as a set. The algorithm IRI is required for L4 verdicts. Unscoped `rkaf:CascadeClosureV1` MUST NOT accept `cascadeContext` — fixtures requesting amendment-scoped pruning MUST declare `rkaf:behaviorContract: "rkaf:CascadeClosureScopedV1"` (§2.7) so partner runtimes implementing `rkaf:CascadeClosureV1` retain exact parity.
+
+### §2.7 — Amendment-scoped cascade pruning (`rkaf:CascadeClosureScopedV1`)
+
+Legislative and regulatory amendments distinguish **additive** operations (`add-end`, `insert-after`, `insert-before`), which append new text without altering existing child subdivisions, from **modifying** operations (`strike`, `strike-insert`, `amend-to-read`, `repeal`, `redesignate`), which rewrite, remove, or renumber existing descendants.
+
+When a `BehaviorTestCase` declares `rkaf:behaviorContract: "rkaf:CascadeClosureScopedV1"`:
+
+- **Input.** `cascadeContext` is REQUIRED and MUST be a closed object `{ operation: <AmendmentOperation>, targetCitation?: <nonempty string> }`. If `targetCitation` is omitted, the runtime resolves the target citation from the seed node's declared citation (`citation` / `rkaf:hasRegulatoryIdentifier` > `dcterms:identifier` > `rkaf:hasArtifactIdentifier`). Unknown `cascadeContext` keys or unknown operation names MUST yield `MalformedTestCase`.
+- **Citation normalization.** Both canonical US regulatory URNs (`urn:rkaf:us:cfr:<title>:<part>[.<section>]`, `urn:rkaf:us:usc:<title>:<section>[:<subdiv>...]`, per `spec/rkaf-rulemaking.md` §5.2) and normalized display citations (`40 CFR 60`, `40 C.F.R. § 60.1`, `7 U.S.C. § 2015(d)(2)(A)`, `IRC § 63`) parse onto a single structured citation key so mixed-format target and node citations match consistently.
+- **Temporal precedence (normative).** For every incoming dependency reached along C1–C10, the runtime MUST evaluate `is_active_or_adopted_at(as_of)` (§2.4) **before** applying additive citation pruning. A malformed or dangling `rkaf:hasEffectivePeriod` MUST still yield `MalformedTestCase` even when the node would otherwise be pruned.
+- **Pruning rule.** Under a modifying operation, traversal visits every active incoming dependency identically to §2.2. Under an additive operation, an active incoming node whose declared citations (selected by explicit citation precedence above) are non-empty and ALL strictly nested under `targetCitation` is pruned from `affectedSet` and its private downstream dependents are not enqueued. Nodes covering `targetCitation` itself, an ancestor scope, or a mixed set containing any non-descendant citation remain impacted.
+- **Output.** `{ affectedSet: ["<@id>", ...], algorithm: "rkaf:CascadeClosureScopedV1" }`.
 
 ---
 
@@ -614,6 +626,7 @@ The runtime's `BehaviorVerdict` is compared deep-equal to `BehaviorTestCase.rkaf
 |---|---|
 | `rkaf:UsageEligibilityReducer` | `byScope: { <scope>: <level> }` OR `effectiveUsageEligibility: <level>` + `rationale: <str>` |
 | `rkaf:CascadeClosureV1` | `affectedSet: [<@id>, ...]` (set-equal) + `algorithm: "rkaf:CascadeClosureV1"` |
+| `rkaf:CascadeClosureScopedV1` | `affectedSet: [<@id>, ...]` (set-equal) + `algorithm: "rkaf:CascadeClosureScopedV1"` |
 | `rkaf:BridgeContractRule` (per rule) | `bridgeValidationResult: <verdict>` + optional `errorClass: <iri>` + optional `rationale: <str>` |
 | `rkaf:PointInTimeException` | `"<assertion-id>.effectiveStateForAnchor:<anchor-name>": <state>` + `"<assertion-id>.effectiveStateForCurrentUse": <state>` + `caseDecision` (§4.1), or `errorClass` for an unsupported anchor |
 | `rkaf:ConceptResolutionWithConflict` | `conceptResolutionResult: { inputConcept, resolutionStatus, resolutionMethod, cacheStatus, usageCeiling, resolvedAt, ...conditional fields }` + optional `registryConflict: { conflictingEntries: [<@id>+], severity: <severity> }` |

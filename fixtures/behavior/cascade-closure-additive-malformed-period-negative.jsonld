@@ -1,0 +1,39 @@
+{
+  "@context": "../../context/rkaf-context.jsonld",
+  "@id": "urn:rkaf:fixture:beh:casc-additive-malformed-period:case1",
+  "@type": "rkaf:BehaviorTestCase",
+  "rkaf:behaviorContract": "rkaf:CascadeClosureScopedV1",
+  "rkaf:cascadeSeed": "urn:rkaf:fixture:casc:sec-2015",
+  "rkaf:cascadeAsOf": "2026-06-01T00:00:00Z",
+  "cascadeContext": {
+    "operation": "add-end",
+    "targetCitation": "7 USC 2015"
+  },
+  "rkaf:rationale": "Temporal validation (spec/rkaf-behavior.md §2.4 & §2.7) runs before additive citation pruning, so a descendant node carrying a malformed EffectivePeriod timestamp yields MalformedTestCase rather than being silently pruned.",
+  "rkaf:input": {
+    "@graph": [
+      {
+        "@id": "urn:rkaf:fixture:casc:sec-2015",
+        "@type": "rkaf:Assertion",
+        "dcterms:identifier": "7 U.S.C. § 2015",
+        "rkaf:assertionOrigin": "rkaf:humanAsserted",
+        "rkaf:epistemicBasis": "rkaf:editorialAssertion"
+      },
+      {
+        "@id": "urn:rkaf:fixture:casc:rule-descendant-malformed",
+        "@type": "rkaf:Assertion",
+        "dcterms:identifier": "7 USC 2015(d)(2)(A)",
+        "rkaf:assertionOrigin": "rkaf:humanAsserted",
+        "rkaf:epistemicBasis": "rkaf:editorialAssertion",
+        "rkaf:derivedFromFragment": "urn:rkaf:fixture:casc:sec-2015",
+        "rkaf:hasEffectivePeriod": "urn:rkaf:fixture:casc:ep-bad"
+      },
+      {
+        "@id": "urn:rkaf:fixture:casc:ep-bad",
+        "@type": "rkaf:EffectivePeriod",
+        "rkaf:effectivePeriodStart": "not-a-date"
+      }
+    ]
+  },
+  "rkaf:expectedRuntimeError": "rkaf:MalformedTestCase"
+}

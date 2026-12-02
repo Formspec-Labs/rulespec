@@ -49,6 +49,7 @@ BridgeIssueAttestationContract = Term("rkaf:BridgeIssueAttestationContract")
 BridgeValidationResult = Term("rkaf:BridgeValidationResult")
 CJIS = Term("rkaf:CJIS")
 CalibrationStatus = Term("rkaf:CalibrationStatus")
+CascadeClosureScopedV1 = Term("rkaf:CascadeClosureScopedV1")
 CascadeClosureV1 = Term("rkaf:CascadeClosureV1")
 ClaimantAttribution = Term("rkaf:ClaimantAttribution")
 ClosureClaim = Term("rkaf:ClosureClaim")
@@ -918,6 +919,7 @@ _TERM_NAMES: tuple[str, ...] = (
     "BridgeValidationResult",
     "CJIS",
     "CalibrationStatus",
+    "CascadeClosureScopedV1",
     "CascadeClosureV1",
     "ClaimantAttribution",
     "ClosureClaim",

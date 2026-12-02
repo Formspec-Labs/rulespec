@@ -222,23 +222,256 @@ pub fn normalize_citation(citation: &str) -> String {
         .join(" ")
 }
 
+/// Structured citation key bridging display spellings (`40 CFR 60.1`,
+/// `7 USC 2015(d)(2)(A)`, `IRC § 63`) and canonical Rulespec regulatory URNs
+/// (`urn:rkaf:us:cfr:40:60.1`, `urn:rkaf:us:usc:7:2015:d`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ParsedCitation {
+    /// U.S. Code of Federal Regulations part, optional section, and subdivisions.
+    UsCfr {
+        /// Title number without leading zeros (e.g. `"40"`).
+        title: String,
+        /// Lowercased part token (e.g. `"60"`, `"15a"`, `"101-1"`).
+        part: String,
+        /// Optional lowercased section suffix after `.` (e.g. `"1"`, `"5375a"`).
+        section: Option<String>,
+        /// Lowercased structural subdivisions (e.g. `["a", "2"]`).
+        subdivisions: Vec<String>,
+    },
+    /// U.S. Code title, section, and subdivisions.
+    UsUsc {
+        /// Title number without leading zeros (e.g. `"7"`, `"26"`).
+        title: String,
+        /// Lowercased section token (e.g. `"2015"`, `"1070a"`).
+        section: String,
+        /// Lowercased structural subdivisions (e.g. `["d", "2", "a"]`).
+        subdivisions: Vec<String>,
+    },
+    /// Fallback normalized citation outside the US CFR/USC grammars.
+    Other(String),
+}
+
+fn strip_leading_zeros(digits: &str) -> Option<String> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_paren_subdivisions(mut rest: &str) -> Option<Vec<String>> {
+    let mut subs = Vec::new();
+    rest = rest.trim();
+    while !rest.is_empty() {
+        let after_open = rest.strip_prefix('(')?;
+        let close = after_open.find(')')?;
+        let token = after_open.get(..close)?.trim();
+        if token.is_empty() {
+            return None;
+        }
+        subs.push(token.to_ascii_lowercase());
+        rest = after_open.get(close.saturating_add(1)..)?.trim();
+    }
+    Some(subs)
+}
+
+fn split_base_and_parens(raw: &str) -> Option<(&str, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(paren_pos) = trimmed.find('(') {
+        let base = trimmed.get(..paren_pos)?.trim();
+        let subs = parse_paren_subdivisions(trimmed.get(paren_pos..)?)?;
+        if base.is_empty() {
+            return None;
+        }
+        Some((base, subs))
+    } else {
+        Some((trimmed, Vec::new()))
+    }
+}
+
+fn parse_cfr_part_and_section(raw: &str) -> Option<(String, Option<String>)> {
+    if let Some((part, section)) = raw.split_once('.') {
+        if part.is_empty() || section.is_empty() || section.contains('.') {
+            return None;
+        }
+        Some((part.to_ascii_lowercase(), Some(section.to_ascii_lowercase())))
+    } else {
+        if raw.is_empty() {
+            return None;
+        }
+        Some((raw.to_ascii_lowercase(), None))
+    }
+}
+
+fn parse_urn_citation(normalized: &str) -> Option<ParsedCitation> {
+    if let Some(rest) = normalized.strip_prefix("urn:rkaf:us:cfr:") {
+        let mut parts = rest.split(':');
+        let title = strip_leading_zeros(parts.next()?)?;
+        let part_sec = parts.next()?;
+        let (base, mut subdivisions) = split_base_and_parens(part_sec)?;
+        let (part, section) = parse_cfr_part_and_section(base)?;
+        for extra in parts {
+            let trimmed = extra.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            subdivisions.push(trimmed.to_ascii_lowercase());
+        }
+        return Some(ParsedCitation::UsCfr {
+            title,
+            part,
+            section,
+            subdivisions,
+        });
+    }
+    if let Some(rest) = normalized.strip_prefix("urn:rkaf:us:usc:") {
+        let mut parts = rest.split(':');
+        let title = strip_leading_zeros(parts.next()?)?;
+        let sec_raw = parts.next()?;
+        let (section, mut subdivisions) = split_base_and_parens(sec_raw)?;
+        for extra in parts {
+            let trimmed = extra.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            subdivisions.push(trimmed.to_ascii_lowercase());
+        }
+        return Some(ParsedCitation::UsUsc {
+            title,
+            section: section.to_ascii_lowercase(),
+            subdivisions,
+        });
+    }
+    None
+}
+
+fn parse_display_citation(normalized: &str) -> Option<ParsedCitation> {
+    let mut words = normalized.splitn(3, ' ');
+    let title_raw = words.next()?;
+    let body_kind = words.next()?;
+    let remainder = words.next()?.trim();
+    let title = strip_leading_zeros(title_raw)?;
+    match body_kind {
+        "CFR" => {
+            let (base, subdivisions) = split_base_and_parens(remainder)?;
+            let (part, section) = parse_cfr_part_and_section(base)?;
+            Some(ParsedCitation::UsCfr {
+                title,
+                part,
+                section,
+                subdivisions,
+            })
+        }
+        "USC" => {
+            let (section, subdivisions) = split_base_and_parens(remainder)?;
+            Some(ParsedCitation::UsUsc {
+                title,
+                section: section.to_ascii_lowercase(),
+                subdivisions,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Parse a statutory or regulatory citation into its canonical comparison key.
+///
+/// Maps both canonical `urn:rkaf:us:{cfr,usc}:...` regulatory identifiers
+/// (`spec/rkaf-rulemaking.md` §5.2) and normalized display citations
+/// (`40 CFR 60.1`, `7 U.S.C. § 2015(d)`, `IRC § 63`) onto the same structured
+/// key so mixed-format cascade scopes match reliably.
+pub fn parse_citation(citation: &str) -> ParsedCitation {
+    let normalized = normalize_citation(citation);
+    if normalized.is_empty() {
+        return ParsedCitation::Other(String::new());
+    }
+    if let Some(parsed) = parse_urn_citation(&normalized) {
+        return parsed;
+    }
+    if let Some(parsed) = parse_display_citation(&normalized) {
+        return parsed;
+    }
+    ParsedCitation::Other(normalized)
+}
+
+fn parsed_is_ancestor(anc: &ParsedCitation, desc: &ParsedCitation) -> bool {
+    match (anc, desc) {
+        (
+            ParsedCitation::UsCfr {
+                title: at,
+                part: ap,
+                section: asec,
+                subdivisions: asubs,
+            },
+            ParsedCitation::UsCfr {
+                title: dt,
+                part: dp,
+                section: dsec,
+                subdivisions: dsubs,
+            },
+        ) => {
+            if at != dt || ap != dp {
+                return false;
+            }
+            match (asec, dsec) {
+                (None, Some(_)) => asubs.is_empty(),
+                (None, None) => {
+                    asubs.len() < dsubs.len() && dsubs.starts_with(asubs.as_slice())
+                }
+                (Some(a), Some(d)) if a == d => {
+                    asubs.len() < dsubs.len() && dsubs.starts_with(asubs.as_slice())
+                }
+                _ => false,
+            }
+        }
+        (
+            ParsedCitation::UsUsc {
+                title: at,
+                section: asec,
+                subdivisions: asubs,
+            },
+            ParsedCitation::UsUsc {
+                title: dt,
+                section: dsec,
+                subdivisions: dsubs,
+            },
+        ) => {
+            at == dt
+                && asec == dsec
+                && asubs.len() < dsubs.len()
+                && dsubs.starts_with(asubs.as_slice())
+        }
+        (ParsedCitation::Other(a), ParsedCitation::Other(d)) => {
+            if a.is_empty() || d.is_empty() || a == d {
+                return false;
+            }
+            let Some(rest) = d.strip_prefix(a.as_str()) else {
+                return false;
+            };
+            rest.starts_with('(')
+                || rest.starts_with('.')
+                || (a.starts_with("urn:") && rest.starts_with(':'))
+        }
+        _ => false,
+    }
+}
+
 /// Return `true` iff `descendant` is strictly nested inside `ancestor`.
 ///
-/// Both arguments are normalized before comparison. Structural boundaries are
-/// `(`, `.`, and (for `urn:` citations) `:`, preventing false prefix matches
-/// such as `7 USC 201` matching `7 USC 2015`.
+/// Both arguments are parsed onto a shared citation key covering both display
+/// citations (`40 CFR 60`, `7 U.S.C. § 2015(d)`) and canonical regulatory URNs
+/// (`urn:rkaf:us:cfr:40:60.1`, `urn:rkaf:us:usc:7:2015:d`), preventing false
+/// prefix matches such as `7 USC 201` matching `7 USC 2015`.
 pub fn is_ancestor(ancestor: &str, descendant: &str) -> bool {
-    let anc = normalize_citation(ancestor);
-    let desc = normalize_citation(descendant);
-    if anc.is_empty() || desc.is_empty() || anc == desc {
-        return false;
-    }
-    let Some(rest) = desc.strip_prefix(anc.as_str()) else {
-        return false;
-    };
-    rest.starts_with('(')
-        || rest.starts_with('.')
-        || (anc.starts_with("urn:") && rest.starts_with(':'))
+    let anc = parse_citation(ancestor);
+    let desc = parse_citation(descendant);
+    parsed_is_ancestor(&anc, &desc)
 }
 
 /// Return `true` iff an amendment operation on `op_target` affects `rule_citation`.
@@ -250,18 +483,20 @@ pub fn op_affects_citation(
     op_target: &str,
     operation: AmendmentOperation,
 ) -> bool {
-    let rule = normalize_citation(rule_citation);
-    let target = normalize_citation(op_target);
-    if rule.is_empty() || target.is_empty() {
+    let rule = parse_citation(rule_citation);
+    let target = parse_citation(op_target);
+    if matches!(&rule, ParsedCitation::Other(s) if s.is_empty())
+        || matches!(&target, ParsedCitation::Other(s) if s.is_empty())
+    {
         return false;
     }
     if rule == target {
         return true;
     }
-    if is_ancestor(&rule, &target) {
+    if parsed_is_ancestor(&rule, &target) {
         return true;
     }
-    if is_ancestor(&target, &rule) {
+    if parsed_is_ancestor(&target, &rule) {
         return operation.is_modifying();
     }
     false
@@ -307,6 +542,21 @@ mod tests {
             "urn:rkaf:us:usc:7:2015",
             "urn:rkaf:us:usc:7:2015:d"
         ));
+        // Mixed canonical URN and human-readable display citations share one parsed key.
+        assert!(is_ancestor("40 CFR 60", "urn:rkaf:us:cfr:40:60.1"));
+        assert!(is_ancestor("urn:rkaf:us:cfr:40:60", "40 C.F.R. § 60.1(a)"));
+        assert!(is_ancestor("7 USC 2015", "urn:rkaf:us:usc:7:2015:d"));
+        assert!(is_ancestor("urn:rkaf:us:usc:7:2015", "7 U.S.C. § 2015(d)(2)(A)"));
+        assert!(is_ancestor("IRC section 63", "urn:rkaf:us:usc:26:63:c:5"));
+        assert_eq!(
+            parse_citation("40 CFR 60.1"),
+            parse_citation("urn:rkaf:us:cfr:40:60.1")
+        );
+        assert_eq!(
+            parse_citation("7 U.S.C. § 2015"),
+            parse_citation("urn:rkaf:us:usc:7:2015")
+        );
+        assert!(!is_ancestor("40 CFR 60.1", "urn:rkaf:us:cfr:40:60.10"));
         assert!(!is_ancestor("7 USC 2015", "7 USC 2015"));
         assert!(!is_ancestor("7 USC 201", "7 USC 2015"));
         assert!(!is_ancestor("7 CFR 273.3", "7 CFR 273.30"));
