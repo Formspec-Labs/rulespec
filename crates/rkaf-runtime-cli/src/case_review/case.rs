@@ -109,13 +109,14 @@ pub fn select<'a>(
 
 pub fn excerpt(report: &Report, row: &CaseRow) -> CaseExcerpt {
     let case = &row.case;
+    let anchor = report.baseline.evaluation_anchor.as_str();
     let event = report
         .case_context
         .filing_event
         .as_deref()
-        .unwrap_or_else(|| match report.baseline.evaluation_anchor.as_str() {
+        .unwrap_or(match anchor {
             "rkaf:applicationSubmissionTime" => "application filing",
-            _ => report.baseline.evaluation_anchor.as_str(),
+            _ => anchor,
         });
     let recorded = optional_field(&case.recorded_rule);
     let selected = row.baseline.expected_id();

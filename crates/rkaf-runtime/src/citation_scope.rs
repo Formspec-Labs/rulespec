@@ -149,21 +149,18 @@ fn match_irc_prefix(tail: &str) -> Option<usize> {
     if after_irc == 3 {
         return None;
     }
-    let after_marker = if let Some(rest) = tail.get(after_irc..) {
-        if rest.starts_with("section") {
-            let after_section = consume_whitespace(tail, after_irc.saturating_add(7));
-            if after_section > after_irc.saturating_add(7) {
-                after_section
-            } else {
-                return None;
-            }
-        } else if rest.starts_with('§') {
-            consume_whitespace(tail, after_irc.saturating_add('§'.len_utf8()))
-        } else {
-            after_irc
+    let rest = tail.get(after_irc..)?;
+    let after_marker = if rest.starts_with("section") {
+        let section_end = after_irc.saturating_add("section".len());
+        let after_section = consume_whitespace(tail, section_end);
+        if after_section == section_end {
+            return None;
         }
+        after_section
+    } else if rest.starts_with('§') {
+        consume_whitespace(tail, after_irc.saturating_add('§'.len_utf8()))
     } else {
-        return None;
+        after_irc
     };
     let next_byte = tail.as_bytes().get(after_marker).copied()?;
     next_byte.is_ascii_digit().then_some(after_marker)

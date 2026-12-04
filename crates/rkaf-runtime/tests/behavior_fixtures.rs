@@ -57,7 +57,7 @@ fn assert_value_passes(name: &str, tc: &Value) {
     // on a dangling IRI). When present, evaluate_and_check MUST error with a
     // matching variant; an Ok verdict is a failure.
     let expected_err = tc.get("rkaf:expectedRuntimeError").and_then(Value::as_str);
-    match (Runtime::evaluate_and_check(&tc), expected_err) {
+    match (Runtime::evaluate_and_check(tc), expected_err) {
         (Ok(_), None) => {}
         (Ok(_), Some(want)) => {
             panic!("fixture {name} expected runtime error {want:?} but got Ok verdict")
