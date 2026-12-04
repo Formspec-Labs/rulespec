@@ -479,16 +479,12 @@ fn eligible_mapping(
         Some("skos:broadMatch" | "skos:narrowMatch") => true,
         _ => false,
     };
-    if !release_is_exact_complete_member(source_release, source_id, graph, time)?
-        || !release_is_exact_complete_member(target_release, target_id, graph, time)?
-        || !mapping_is_applicable(mapping, graph, &context.requested_purposes)
-        || !mapping_lifecycle_is_active(mapping, graph, time)?
-        || !publication_attestation_for(mapping_id, effective_attestations)
-        || !method_supported
-    {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(release_is_exact_complete_member(source_release, source_id, graph, time)?
+        && release_is_exact_complete_member(target_release, target_id, graph, time)?
+        && mapping_is_applicable(mapping, graph, &context.requested_purposes)
+        && mapping_lifecycle_is_active(mapping, graph, time)?
+        && publication_attestation_for(mapping_id, effective_attestations)
+        && method_supported)
 }
 
 fn mapping_id(mapping: &Value) -> Result<&str, RuntimeError> {

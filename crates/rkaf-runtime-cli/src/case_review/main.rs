@@ -31,7 +31,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Import a CSV and write an offline case comparison.
-    Compare(Compare),
+    Compare(Box<Compare>),
     /// Read one saved case without its batch and shared archive.
     Case {
         /// JSON produced by compare or saved from the batch browser report.
@@ -169,7 +169,7 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Compare(args) => run_compare(args),
+        Command::Compare(args) => run_compare(*args),
         Command::Case {
             report,
             case_id,
@@ -182,8 +182,14 @@ fn main() -> Result<()> {
             let excerpt = case::excerpt(&report, row);
             match format {
                 CaseFormat::Json => print_json(&excerpt),
-                CaseFormat::Html => Ok(print!("{}", case::html(&excerpt)?)),
-                CaseFormat::Text => Ok(println!("{}", excerpt.explanation)),
+                CaseFormat::Html => {
+                    print!("{}", case::html(&excerpt)?);
+                    Ok(())
+                }
+                CaseFormat::Text => {
+                    println!("{}", excerpt.explanation);
+                    Ok(())
+                }
             }
         }
         Command::Evidence {
