@@ -41,7 +41,7 @@ mkdir "$source_dir"
 # Generate into this snapshot so a previous checkout's schemas cannot enter the validator.
 git archive "$revision" -- crates constraints tools/compile_all.sh tools/constraints_compile.py \
   context/rkaf-context.jsonld fixtures/behavior/point-in-time-filing-date.jsonld \
-  examples/case-date LICENSE-CODE LICENSE-SPEC VERSION | tar -xf - -C "$source_dir"
+  examples/case-date LICENSE LICENSE-CODE LICENSE-SPEC NOTICE VERSION | tar -xf - -C "$source_dir"
 (
   cd "$source_dir"
   PYTHON="${PYTHON:-python3}" bash tools/compile_all.sh --runtime-schemas
@@ -60,7 +60,7 @@ cp context/rkaf-context.jsonld "$install/context/"
 cp examples/case-date/{cases.csv,filing-evidence.csv} "$install/examples/case-date/"
 cp examples/case-date/sources/{404-1527.xml,404-1520c.xml,SHA256SUMS} "$install/examples/case-date/sources/"
 cp examples/case-date/QUICKSTART.md "$install/README.md"
-cp LICENSE-CODE LICENSE-SPEC VERSION "$install/"
+cp LICENSE LICENSE-CODE LICENSE-SPEC NOTICE VERSION "$install/"
 (
   cd "$install/examples/case-date/sources"
   checksum -c SHA256SUMS >&2
