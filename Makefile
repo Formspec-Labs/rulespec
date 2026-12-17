@@ -20,7 +20,7 @@ CARGO_MANIFEST = --manifest-path crates/Cargo.toml
 # targets other than cue-vet). Run tools/install-cue.sh once to populate it.
 CUE           = .tools/cue
 
-.PHONY: all help build build-runtime-cli test test-rust test-shapes test-document-capture test-reference-corpora test-audits test-conformance test-package test-package-artifacts test-package-conformance test-package-projection test-artifact-encoder-compat clean compile cue-vet
+.PHONY: all help build build-runtime-cli test test-rust test-shapes test-document-capture test-reference-corpora test-audits test-conformance test-package test-package-artifacts test-package-conformance test-package-projection test-package-extrapolator test-artifact-encoder-compat clean compile cue-vet
 
 # Scratch venvs for installed-wheel checks. Each stays outside the tree so no
 # source checkout can satisfy an import. Keeping the artifact-only environment
@@ -74,7 +74,7 @@ test: test-rust test-shapes test-audits test-document-capture test-conformance t
 
 # The artifact wheel and graph validator use separate environments. Installing
 # both together cannot prove that an artifact-only consumer avoids RDF/SHACL.
-test-package: test-package-conformance test-package-projection
+test-package: test-package-conformance test-package-projection test-package-extrapolator
 
 # The wheel ships platform-fixtures/, whose artifacts name this package's own
 # version as their verifier, so a version bump without a regenerated corpus
@@ -84,6 +84,7 @@ test-package-artifacts:
 	$(PYTHON) tools/build_platform_artifact_fixtures.py --check
 	uv run --project packages/rulespec-artifacts python -m unittest discover -s packages/rulespec-artifacts/tests -p 'test_*.py'
 	uv build --project packages/rulespec-artifacts --wheel --out-dir dist/artifacts
+	$(PYTHON) tools/license_sync.py --check-wheel $(ARTIFACT_WHEEL_GLOB) --expected-expression "Apache-2.0 AND CC-BY-4.0" --expected-files LICENSE,LICENSE-CODE,LICENSE-SPEC,NOTICE
 	uv venv --python 3.12 "$(ARTIFACT_PACKAGE_CHECK_DIR)"
 	VIRTUAL_ENV="$(ARTIFACT_PACKAGE_CHECK_DIR)" uv pip install --quiet $(ARTIFACT_WHEEL_GLOB)
 	cd "$(ARTIFACT_PACKAGE_CHECK_DIR)" && ./bin/python -c 'import importlib.util; import rulespec_artifacts as package; from importlib.metadata import distributions, requires, version; excluded={"rdfcanon", "rdflib", "pyshacl"}; installed={item.metadata["Name"].lower() for item in distributions() if item.metadata["Name"]}; assert version("rulespec-artifacts") == package.__version__; assert not requires("rulespec-artifacts"); assert not installed & excluded; assert all(importlib.util.find_spec(name) is None for name in excluded)'
@@ -98,6 +99,7 @@ test-package-artifacts:
 test-package-conformance: test-package-artifacts
 	rm -rf dist/conformance "$(CONFORMANCE_PACKAGE_CHECK_DIR)"
 	uv build --wheel --out-dir dist/conformance
+	$(PYTHON) tools/license_sync.py --check-wheel dist/conformance/rulespec_conformance-*.whl --expected-expression "Apache-2.0 AND CC-BY-4.0" --expected-files LICENSE,LICENSE-CODE,LICENSE-SPEC,NOTICE
 	uv venv --python 3.12 "$(CONFORMANCE_PACKAGE_CHECK_DIR)"
 	VIRTUAL_ENV="$(CONFORMANCE_PACKAGE_CHECK_DIR)" uv pip install --quiet $(ARTIFACT_WHEEL_GLOB) dist/conformance/*.whl
 	cd "$(CONFORMANCE_PACKAGE_CHECK_DIR)" && ./bin/rulespec-ci-validate
@@ -112,12 +114,20 @@ test-package-conformance: test-package-artifacts
 test-package-projection:
 	rm -rf dist/projection "$(PROJECTION_PACKAGE_CHECK_DIR)"
 	uv run --project packages/rulespec-projection python -m unittest discover -s packages/rulespec-projection/tests -p 'test_*.py'
-	uv build --project packages/rulespec-projection --wheel --out-dir dist/projection
+	uv build --project packages/rulespec-projection --wheel --sdist --out-dir dist/projection
+	$(PYTHON) tools/license_sync.py --check-wheel $(PROJECTION_WHEEL_GLOB) --expected-expression "Apache-2.0" --expected-files LICENSE-CODE,NOTICE
+	$(PYTHON) tools/license_sync.py --check-sdist dist/projection/rulespec_projection-*.tar.gz --expected-files LICENSE-CODE,NOTICE
 	uv venv --python 3.12 "$(PROJECTION_PACKAGE_CHECK_DIR)"
 	VIRTUAL_ENV="$(PROJECTION_PACKAGE_CHECK_DIR)" uv pip install --quiet $(PROJECTION_WHEEL_GLOB)
 	cd "$(PROJECTION_PACKAGE_CHECK_DIR)" && ./bin/python -c 'import sys; import rulespec_projection as package; from importlib.metadata import distributions, requires, version; assert version("rulespec-projection") == package.__version__; assert not requires("rulespec-projection"); installed={item.metadata["Name"].lower() for item in distributions() if item.metadata["Name"]}; assert installed == {"rulespec-projection"}, installed; loaded=sorted(name for name in sys.modules if name.partition(".")[0] not in sys.stdlib_module_names and not name.startswith(("rulespec_projection", "_"))); assert loaded == [], loaded'
 	cd "$(PROJECTION_PACKAGE_CHECK_DIR)" && ./bin/python -m unittest discover -s "$(CURDIR)/packages/rulespec-projection/tests" -p 'test_*.py'
 	rm -rf "$(PROJECTION_PACKAGE_CHECK_DIR)"
+
+test-package-extrapolator:
+	rm -rf dist/extrapolator
+	uv build --project packages/rulespec-extrapolator --wheel --sdist --out-dir dist/extrapolator
+	$(PYTHON) tools/license_sync.py --check-wheel dist/extrapolator/rulespec_extrapolator-*.whl --expected-expression "Apache-2.0 AND CC-BY-4.0" --expected-files LICENSE,LICENSE-CODE,LICENSE-SPEC,NOTICE
+	$(PYTHON) tools/license_sync.py --check-sdist dist/extrapolator/rulespec_extrapolator-*.tar.gz --expected-files LICENSE,LICENSE-CODE,LICENSE-SPEC,NOTICE
 
 test-artifact-encoder-compat: test-package-artifacts
 	test -n "$(PREVIOUS_ARTIFACT_WHEEL)"
@@ -150,6 +160,7 @@ test-audits:
 	$(PYTHON) tools/constraints_parity.py
 	$(PYTHON) tools/projector_parity.py
 	$(PYTHON) tools/version_sync.py --check
+	$(PYTHON) tools/license_sync.py --check
 	$(PYTHON) tools/codegen_drift_audit.py
 
 # The capture parent schema, its profile meta-schema and the invariant
