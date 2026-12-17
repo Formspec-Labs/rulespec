@@ -137,3 +137,9 @@ Spec text changes require a separate discussion before any shape or fixture chan
 ## Code of conduct
 
 Contributors are expected to engage constructively. Disagreement on technical decisions is welcome; ad hominem is not. The shape-batch method is itself a code-of-conduct mechanism: it forces disagreement to be expressed as classified violations against the existing artifacts, which keeps debate concrete.
+
+## License
+
+Please contribute original code under [Apache 2.0](LICENSE-CODE) and original
+specification material under [CC BY 4.0](LICENSE-SPEC). Follow the
+[licensing guide](LICENSE) for mixed changes and preserve upstream notices.

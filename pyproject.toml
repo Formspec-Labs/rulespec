@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -10,11 +10,8 @@ version = "0.2.0-pre.19"
 description = "Rulespec conformance validator and contract: SHACL suite, compiled schemas, JSON-LD context, the rkaf vocabulary as importable constants, and the CI gate that applies them."
 readme = "README.md"
 requires-python = ">=3.12"
-# Dual, and not yet settled. The wheel carries code (LICENSE-CODE) alongside
-# shapes, context and fixtures (LICENSE-SPEC); declaring one SPDX identifier
-# would misstate the terms of the data it ships. Both files are placeholders —
-# fix this before publishing anywhere.
-license = { text = "See LICENSE, LICENSE-CODE, and LICENSE-SPEC (dual, placeholders)" }
+license = "Apache-2.0 AND CC-BY-4.0"
+license-files = ["LICENSE", "LICENSE-CODE", "LICENSE-SPEC", "NOTICE"]
 
 dependencies = [
     # A floor, not a pin: the workspace source below decides where uv resolves

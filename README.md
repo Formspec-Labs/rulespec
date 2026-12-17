@@ -235,8 +235,9 @@ In practice, schemas, validation shapes, fixtures, and the runtime move together
 
 ## License
 
-- **Specification, schemas, shapes, and documentation** — see [`LICENSE-SPEC`](LICENSE-SPEC). Published openly so any tool in any organization can adopt Rulespec without negotiation.
-- **Tooling and runtime** — see [`LICENSE-CODE`](LICENSE-CODE). Professionally licensable for organizations that want supported implementations.
+Rulespec software uses [Apache 2.0](LICENSE-CODE). The original specification,
+schemas, shapes, contexts, fixtures and documentation use [CC BY 4.0](LICENSE-SPEC).
+See the [licensing guide](LICENSE) for attribution and third-party material.
 
 ## Citing
 
